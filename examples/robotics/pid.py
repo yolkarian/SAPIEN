@@ -52,7 +52,7 @@ def demo(use_internal_drive, use_external_pid):
     viewer = Viewer(renderer)
     viewer.set_scene(scene)
     viewer.set_camera_xyz(x=-2, y=0, z=1)
-    viewer.set_camera_rpy(y=0, p=-0.3, r=0)
+    viewer.set_camera_rpy(r=0, p=-0.3, y=0)
 
     # Load URDF
     loader: sapien.URDFLoader = scene.create_urdf_loader()

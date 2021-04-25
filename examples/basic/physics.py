@@ -185,16 +185,16 @@ def main():
     actor.set_damping(linear=args.linear_damping, angular=args.angular_damping)
     # ---------------------------------------------------------------------------- #
 
+    rscene = scene.get_renderer_scene()
+    rscene.set_ambient_light([0.5, 0.5, 0.5])
+    rscene.add_directional_light([0, 1, -1], [0.5, 0.5, 0.5])
+    
     viewer = Viewer(renderer)
     viewer.set_scene(scene)
 
     viewer.set_camera_xyz(x=-2, y=0, z=2.5)
-    viewer.set_camera_rpy(y=0, p=-np.arctan2(2, 2), r=0)
+    viewer.set_camera_rpy(r=0, p=-np.arctan2(2, 2), y=0)
     viewer.window.set_camera_parameters(near=0.001, far=100, fovy=1)
-
-    rscene = scene.get_renderer_scene()
-    rscene.set_ambient_light([0.5, 0.5, 0.5])
-    rscene.add_directional_light([0, 1, -1], [0.5, 0.5, 0.5])
 
     steps = 0
     pause = True

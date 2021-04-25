@@ -196,7 +196,7 @@ def main():
     # ---------------------------------------------------------------------------- #
     scene.add_ground(altitude=0)
     car = create_car(scene, joint_friction=args.joint_friction, joint_damping=args.joint_damping)
-    car.set_pose(sapien.Pose(p=[0., 0., 1.0]))
+    car.set_pose(sapien.Pose(p=[0., 0., 0.34]))
     print('The dof of the articulation is', car.dof)
     # ---------------------------------------------------------------------------- #
 
@@ -204,13 +204,13 @@ def main():
     viewer.set_scene(scene)
 
     viewer.set_camera_xyz(x=-12, y=0, z=15)
-    viewer.set_camera_rpy(y=0, p=-np.arctan2(2, 2), r=0)
+    viewer.set_camera_rpy(r=0, p=-np.arctan2(2, 2), y=0)
     viewer.window.set_camera_parameters(near=0.001, far=100, fovy=1)
     viewer.focus_actor(car)
 
     rscene = scene.get_renderer_scene()
     rscene.set_ambient_light([0.5, 0.5, 0.5])
-    rscene.add_directional_light([0, 1, -1], [0.5, 0.5, 0.5])
+    rscene.add_directional_light([0, 1, -1], [0.5, 0.5, 0.5], shadow=True)
 
     # ---------------------------------------------------------------------------- #
     # Control a toy car
@@ -225,9 +225,9 @@ def main():
     position = 0.0  # position target of joints
     velocity = 0.0  # velocity target of joints
     steps = 0
-    last_step = -8
+    last_step = -4
     while not viewer.closed:
-        if steps - last_step < 8:
+        if steps - last_step < 4:
             pass  # prevent multiple changes for one key press
         else:
             last_step = steps
@@ -267,8 +267,6 @@ def main():
             print('Joint positions', car.get_qpos())
             print('Joint velocities', car.get_qvel())
         steps += 1
-
-    del scene
 
 
 if __name__ == '__main__':
