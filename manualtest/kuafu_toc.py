@@ -125,7 +125,7 @@ def main():
 
     scene.renderer_scene.set_ambient_light([0.003, 0.003, 0.003])
     # dirlight = scene.add_directional_light(
-    #     [0, 0.5, -1], color=[5.0, 5.0, 5.0]
+    #     [0, 0.5, -1], color=[2.0, 2.0, 2.0]
     # )
 
     # slight = scene.add_spot_light(
