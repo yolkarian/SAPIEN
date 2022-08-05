@@ -7,7 +7,7 @@ from transforms3d.quaternions import qmult, mat2quat, rotate_vector
 import sapien.core.pysapien.renderer as R
 from sapien.asset import download_partnet_mobility, create_dome_envmap
 
-from controller import Viewer
+from sapien.utils import Viewer
 
 
 def create_table(
