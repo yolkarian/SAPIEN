@@ -1,6 +1,6 @@
 import sapien
 from sapien import Scene, Entity, Pose, ActorBuilder
-from sapien.physx import PhysxSystem
+from sapien.physx import PhysxCpuSystem
 from sapien.render import RenderSystem
 from sapien.utils.viewer import Viewer
 from sapien.sensor import StereoDepthSensor, StereoDepthSensorConfig
@@ -115,7 +115,7 @@ def main():
     sapien.render.set_ray_tracing_samples_per_pixel(4)
 
     render_system = RenderSystem()
-    physx_system = PhysxSystem()
+    physx_system = PhysxCpuSystem()
     scene = build_scene(render_system, physx_system)
 
     sensor_entity = Entity()
