@@ -426,7 +426,12 @@ shader source.
 
 The `shadows` bool variant defines `SHADOWS`: one hard shadow ray per light for the
 first `maxShadowLights` (default 4) lights facing the surface point, in the order
-point, directional, spot, parallelogram; later lights are unshadowed. The `spp`
+point, directional, spot, parallelogram; later lights are unshadowed. Shadow rays
+follow the same alpha semantics as the camera's coverage: OPAQUE blocks, a MASK
+cut-out passes, and a BLEND surface passes the fraction its alpha leaves uncovered
+(drawn deterministically per pixel, sample and triangle, so a frame repeats exactly).
+Transmission is not modelled: a covered surface blocks a batch shadow ray from either
+side. The `spp`
 uniform (default 1, 1..32) supersamples the primary ray with a fixed Halton pattern:
 deterministic, no random numbers, no accumulation or denoiser. Parallelogram lights
 are sampled at their centre with a hard shadow.
