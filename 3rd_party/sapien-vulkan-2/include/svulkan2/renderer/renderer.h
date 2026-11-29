@@ -265,6 +265,11 @@ public:
 
   void forceUploadCameraBuffer(scene::Camera &camera);
 
+  /** Refresh the CPU-owned instance and per-object custom-data buffers of an already prepared
+   *  grouped renderer. The caller must ensure the previous frame has finished; object transforms
+   *  and camera buffers are deliberately untouched. */
+  void uploadGroupedInstanceData() { uploadInstances(); }
+
   Renderer(Renderer const &other) = delete;
   Renderer &operator=(Renderer const &other) = delete;
   Renderer(Renderer &&other) = default;

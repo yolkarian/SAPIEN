@@ -682,6 +682,103 @@ class TestRasterShadows(unittest.TestCase):
             lit = float(cam.get_picture("Lighting")[..., :3].mean())
             self.assertGreater(lit, 0.2)
 
+    def _overhead_floor(self, pack: str, occluder):
+        """Lighting and segmentation of the floor from straight above, with the camera offset so
+        the area under an occluder is visible beside it."""
+        with sapien.Scene() as scene:
+            scene.set_ambient_light([0.0, 0.0, 0.0])
+            scene.add_ground(
+                0.0,
+                render_material=sapien.render.RenderMaterial(
+                    base_color=[1, 1, 1, 1], specular_weight=0.0, roughness=1.0
+                ),
+            )
+            scene.add_directional_light([0.0, 0.0, -1.0], [3.0, 3.0, 3.0], shadow=True)
+            occluder_id = -1
+            if occluder is not None:
+                material, half = occluder
+                builder = scene.create_actor_builder()
+                builder.add_box_visual(half_size=half, material=material)
+                actor = builder.build_kinematic()
+                actor.set_pose(sapien.Pose([0.0, 0.0, 0.6]))
+                occluder_id = actor.per_scene_id
+            camera = scene.add_camera(
+                "camera", 64, 64, 1.0, 0.1, 20.0,
+                render_config=make_default_config(pack),
+            )
+            camera.entity.pose = sapien.Pose([0.55, 0.0, 2.0], [0.7071068, 0.0, 0.7071068, 0.0])
+            scene.update_render()
+            camera.take_picture()
+            picture = camera.get_picture("Color" if pack == "minimal" else "Lighting")
+            segmentation = camera.get_picture("Segmentation")[..., 1]
+        return picture[..., :3], segmentation, occluder_id
+
+    def test_opaque_alpha_zero_still_casts_a_shadow(self) -> None:
+        """OPAQUE ignores base_color.a: a black-alpha occluder must both show and shade the floor,
+        in every raster pack with a mesh shadow pass."""
+        for pack in ("default", "minimal", "vr_default"):
+            with self.subTest(pack=pack):
+                clear, _, _ = self._overhead_floor(pack, None)
+                material = sapien.render.RenderMaterial(
+                    base_color=[1.0, 1.0, 1.0, 0.0], specular_weight=0.0, roughness=1.0
+                )
+                material.alpha_mode = "opaque"
+                opaque, segmentation, occluder_id = self._overhead_floor(
+                    pack, (material, [0.5, 0.5, 0.05])
+                )
+                self.assertGreater(float(np.percentile(clear, 1)), 0.2, str(clear.mean()))
+                self.assertGreater(int((segmentation == occluder_id).sum()), 0,
+                                   f"{pack}: an OPAQUE alpha-0 surface must render")
+                self.assertLess(float(np.percentile(opaque, 1)), 0.2 * float(np.percentile(clear, 1)),
+                                f"{pack}: an OPAQUE alpha-0 occluder must shadow the floor")
+
+    def test_mask_holes_do_not_cast_shadows(self) -> None:
+        """A base colour texture whose alpha is 0 under MASK must cut the surface out and leave
+        the floor unshadowed."""
+        for pack in ("default", "minimal", "vr_default"):
+            with self.subTest(pack=pack):
+                clear, _, _ = self._overhead_floor(pack, None)
+                pixels = np.zeros((2, 2, 4), np.uint8)
+                pixels[..., :3] = 255
+                material = sapien.render.RenderMaterial(
+                    base_color=[1.0, 1.0, 1.0, 1.0], specular_weight=0.0, roughness=1.0
+                )
+                material.alpha_mode = "mask"
+                material.base_color_texture = sapien.render.RenderTexture2D(
+                    pixels, "R8G8B8A8Unorm"
+                )
+                masked, segmentation, occluder_id = self._overhead_floor(
+                    pack, (material, [0.5, 0.5, 0.05])
+                )
+                self.assertGreater(float(np.percentile(clear, 1)), 0.2, str(clear.mean()))
+                self.assertEqual(int((segmentation == occluder_id).sum()), 0,
+                                 f"{pack}: a cut-out MASK surface must not render")
+                self.assertGreater(float(np.percentile(masked, 1)),
+                                   0.95 * float(np.percentile(clear, 1)),
+                                   f"{pack}: MASK holes must not shadow")
+
+    def test_trimmed_group_ignores_shadow_light_capacity(self) -> None:
+        """An Albedo-only group does not draw the shadow pass, even if the scene has more
+        shadow-casting directional lights than the full pack supports."""
+        with sapien.Scene() as scene:
+            scene.set_ambient_light([0.3] * 3)
+            add_box(scene, [0.4] * 3, sapien.Pose())
+            for i in range(2):
+                scene.add_directional_light([0.1 * i, 0.0, -1.0], [1, 1, 1], shadow=True)
+            cam = scene.add_camera("cam", 32, 32, 0.8, 0.1, 20,
+                                   render_config=make_default_config())
+            cam.entity.pose = sapien.Pose([-3, 0, 0])
+            group = sapien.render.RenderSystemGroup([scene.render_system])
+            camera_group = group.create_camera_group([cam], ["Albedo"])
+            try:
+                group.gpu_init()
+                group.update_render()
+                camera_group.take_picture()
+                albedo = camera_group.get_picture_cuda("Albedo")
+                self.assertEqual(albedo.shape, [1, 32, 32, 4])
+            finally:
+                group.close()
+
 
 if __name__ == "__main__":
     unittest.main()

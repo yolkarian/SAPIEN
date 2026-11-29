@@ -187,7 +187,8 @@ float openpbrFuzzAlbedo(float mu, float roughness) {
     int row = i.y;
     float next = mix(OPENPBR_FUZZ_ALBEDO[row * 16 + 1], OPENPBR_FUZZ_ALBEDO[(row + 1) * 16 + 1],
                      t.y);
-    albedo += (albedo - next) * (1.0 / 32.0 - mu) * 32.0;
+    // centres are 1/16 apart: one table column spans that interval, not 1/32
+    albedo += (albedo - next) * (1.0 / 32.0 - mu) * 16.0;
   }
   return clamp(albedo, 0.0, 1.0);
 }
@@ -594,6 +595,11 @@ OpenPBR openpbrSurface(Material mat, vec3 base, float metallic, float roughness,
   m.transmissionTint = (m.thinWalled || mat.transmissionDepth <= 0.0)
                            ? clamp(mat.transmissionColor, 0.0, 1.0)
                            : vec3(1.0);
+  // glTF KHR_materials_transmission tints the transmitted light by base_color (factor and
+  // texture). It replaces transmission_color, which the volume path uses for attenuation.
+  if (mat.transmissionTintByBaseColor != 0) {
+    m.transmissionTint = clamp(base, 0.0, 1.0);
+  }
   return m;
 }
 

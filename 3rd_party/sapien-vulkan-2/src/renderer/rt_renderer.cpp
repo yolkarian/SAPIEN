@@ -172,8 +172,17 @@ void RTRenderer::prepareRender(scene::Camera &camera) {
                               mEffectiveExternalTransformCudaInterop);
     }
     mRTTablesVersion = scene->getRTTablesVersion();
-    // zeros when another thread dropped the tables meanwhile: the next frame rebuilds
-    mMaterialVersions = scene->uploadRTMaterials().value_or(scene::Scene::RTMaterialVersions{});
+    // A texture new to this scene invalidates its tables even when the scene topology is
+    // unchanged. uploadRTMaterials() reports that by clearing mRTResourcesVersion; finish the
+    // repack now instead of tracing this frame with the previous materials and descriptors.
+    auto materialVersions = scene->uploadRTMaterials();
+    if (!materialVersions) {
+      scene->buildRTResources(mGeometryInstanceBufferLayout,
+                              mEffectiveExternalTransformCudaInterop);
+      mRTTablesVersion = scene->getRTTablesVersion();
+      materialVersions = scene->uploadRTMaterials();
+    }
+    mMaterialVersions = materialVersions.value_or(scene::Scene::RTMaterialVersions{});
 
     mShaderPackInstance = std::make_shared<shader::RayTracingShaderPackInstance>(
         mContext,

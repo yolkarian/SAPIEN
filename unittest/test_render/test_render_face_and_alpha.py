@@ -179,10 +179,9 @@ class TestOpenSheetShadows(unittest.TestCase):
             floor_builder.build_kinematic().set_pose(sapien.Pose([0.0, 0.0, -0.05]))
             if with_sheet:
                 sheet_builder = scene.create_actor_builder()
-                sheet_builder.add_visual_from_file(
-                    str(path),
-                    material=sapien.render.RenderMaterial(base_color=[0.5, 0.5, 0.5, 1]),
-                )
+                material = sapien.render.RenderMaterial(base_color=[0.5, 0.5, 0.5, 1])
+                material.two_sided = True
+                sheet_builder.add_visual_from_file(str(path), material=material)
                 sheet_builder.build_kinematic().set_pose(sapien.Pose([0.0, 0.0, 0.5]))
             config = rt_config(pack) if pack != "default" else None
             camera = scene.add_camera(
@@ -196,9 +195,9 @@ class TestOpenSheetShadows(unittest.TestCase):
         return float(patch.mean())
 
     def test_open_sheet_shadows_the_floor_in_ray_tracing(self) -> None:
-        """`rt` blocks a shadow ray on an opaque back face, so an open sheet casts a shadow. The
-        rasterizer's shadow pass culls front faces and therefore never records an open sheet as a
-        caster; it is not the reference here."""
+        """An opaque two-sided sheet blocks shadow rays on either face. A one-sided sheet is
+        invisible from the back for both path and shadow rays, so light-sampling strategies
+        must not disagree about its visibility."""
         with tempfile.TemporaryDirectory() as directory:
             path = write_mesh(directory, "quad.obj", QUAD)
             unshadowed = self._floor_brightness("rt", path, False)
@@ -253,6 +252,78 @@ class TestAlphaModes(unittest.TestCase):
     def test_blend_keeps_the_alpha_as_coverage(self) -> None:
         self.assertGreater(self._coverage("blend", 1.0, 1.0), 0.1)
         self.assertLess(self._coverage("blend", 0.0, 1.0), 0.01)
+
+
+class TestRayTracingConsistency(unittest.TestCase):
+    def test_one_sided_sheet_does_not_bias_light_sampling(self) -> None:
+        """A single-sided back face is ignored by both path and shadow rays: NEE, BSDF and MIS
+        must estimate the same environment-lit floor instead of giving it three different values."""
+        results = []
+        for mode in ("nee", "bsdf", "mis"):
+            with tempfile.TemporaryDirectory() as directory:
+                path = write_mesh(directory, "quad.obj", QUAD)
+                with sapien.Scene() as scene:
+                    scene.set_ambient_light([0, 0, 0])
+                    floor = scene.create_actor_builder()
+                    floor.add_box_visual(
+                        half_size=[3, 3, 0.05],
+                        material=sapien.render.RenderMaterial(
+                            base_color=[1, 1, 1, 1], specular_weight=0, roughness=1
+                        ),
+                    )
+                    floor.build_kinematic().set_pose(sapien.Pose([0, 0, -0.05]))
+                    sheet = scene.create_actor_builder()
+                    sheet.add_visual_from_file(str(path), material=[0.5, 0.5, 0.5, 1])
+                    sheet.build_kinematic().set_pose(sapien.Pose([0, 0, 0.5]))
+                    emitter = scene.create_actor_builder()
+                    emitter.add_box_visual(
+                        half_size=[0.5] * 3,
+                        material=sapien.render.RenderMaterial(
+                            emission=[1, 1, 1, 4], base_color=[0, 0, 0, 1]
+                        ),
+                    )
+                    emitter.build_kinematic().set_pose(sapien.Pose([0, 0, 2]))
+                    cfg = rt_config("rt", spp=32)
+                    cfg["lightSampling"] = mode
+                    camera = scene.add_camera(
+                        "camera", SIZE, SIZE, 1.2, 0.05, 20, render_config=cfg
+                    )
+                    camera.entity.pose = sapien.Pose(
+                        [-1.5, 0, 0.25], [0.9961947, 0, 0.0871557, 0]
+                    )
+                    scene.update_render()
+                    camera.take_picture()
+                    image = camera.get_picture("HdrColor")
+                    results.append(float(image[SIZE // 2 - 4:SIZE // 2 + 4,
+                                                  SIZE // 2 - 6:SIZE // 2 + 6, :3].mean()))
+        self.assertGreater(min(results), 0.0)
+        self.assertAlmostEqual(results[0], results[1], delta=max(results) * 0.08)
+        self.assertAlmostEqual(results[2], results[0], delta=max(results) * 0.08)
+
+    def test_transparent_pass_through_does_not_consume_max_depth(self) -> None:
+        """A two-sided fully uncovered box must not hide a wall behind it just because the
+        camera path has to cross two surfaces before reaching the wall."""
+        with sapien.Scene() as scene:
+            scene.set_ambient_light([0.2] * 3)
+            wall = scene.create_actor_builder()
+            wall.add_box_visual(half_size=[0.05, 2, 2], material=[0.8, 0.8, 0.8, 1])
+            wall_actor = wall.build_kinematic()
+            wall_actor.set_pose(sapien.Pose([2, 0, 0]))
+            transparent = sapien.render.RenderMaterial(base_color=[1, 1, 1, 0])
+            transparent.alpha_mode = "blend"
+            transparent.two_sided = True
+            sheet = scene.create_actor_builder()
+            sheet.add_box_visual(half_size=[0.4] * 3, material=transparent)
+            sheet.build_kinematic()
+            cfg = rt_config("rt", spp=1, depth=1)
+            camera = scene.add_camera("camera", SIZE, SIZE, 1, 0.1, 20, render_config=cfg)
+            camera.entity.pose = sapien.Pose([-3, 0, 0])
+            scene.update_render()
+            camera.take_picture()
+            depth = camera.get_picture("Depth")
+            segmentation = camera.get_picture("Segmentation")
+        self.assertAlmostEqual(float(depth[SIZE // 2, SIZE // 2]), 4.95, delta=0.02)
+        self.assertEqual(int(segmentation[SIZE // 2, SIZE // 2, 1]), wall_actor.per_scene_id)
 
 
 class TestShadowCatcherGeometricAovs(unittest.TestCase):

@@ -20,6 +20,20 @@ void SVMetallicMaterial::setCullMode(vk::CullModeFlagBits cullMode) {
   changed();
 }
 
+float SVMetallicMaterial::getOpacity() const {
+  // OPAQUE ignores the alpha, MASK is binary at the base colour alpha, BLEND keeps it. A base
+  // colour texture's alpha is per texel: a MASK material that reports 1 can still have holes.
+  switch (mAlphaMode) {
+  case eAlphaOpaque:
+    return 1.f;
+  case eAlphaMask:
+    return mBuffer.baseColor.a < mAlphaCutoff ? 0.f : 1.f;
+  case eAlphaBlend:
+    return mBuffer.baseColor.a;
+  }
+  return mBuffer.baseColor.a;
+}
+
 std::shared_ptr<SVMetallicMaterial> SVMetallicMaterial::clone() const {
   auto copy = std::make_shared<SVMetallicMaterial>();
   copy->mBuffer = mBuffer;
@@ -27,6 +41,7 @@ std::shared_ptr<SVMetallicMaterial> SVMetallicMaterial::clone() const {
   copy->mCullMode = mCullMode;
   copy->mAlphaMode = mAlphaMode;
   copy->mAlphaCutoff = mAlphaCutoff;
+  copy->mTransmissionTintByBaseColor = mTransmissionTintByBaseColor;
   return copy;
 }
 

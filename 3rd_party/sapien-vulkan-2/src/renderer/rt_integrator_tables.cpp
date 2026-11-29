@@ -195,8 +195,8 @@ void IntegratorTables::build(core::Context &context, scene::Scene &scene,
         float cellSolidAngle = 4.f * kPi / weights.size();
         envEntries.assign(4 * weights.size(), 0);
         for (size_t c = 0; c < weights.size(); ++c) {
-          // the weights are normalized to sum to one, so the table's total is 1
-          float pdf = float(weights[c] / total) / cellSolidAngle;
+          // Alias sampling uses the floored weights, so its total includes the floor as well.
+          float pdf = float(weights[c] / table.total) / cellSolidAngle;
           envEntries[4 * c + 0] = table.entries[c].alias;
           envEntries[4 * c + 1] = table.entries[c].threshold;
           std::memcpy(&envEntries[4 * c + 2], &pdf, sizeof(pdf));

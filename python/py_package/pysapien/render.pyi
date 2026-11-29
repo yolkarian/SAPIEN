@@ -414,9 +414,9 @@ class RenderMaterial:
     """The alpha threshold of "mask" (glTF alphaCutoff, 0.5 by default)."""
     alpha_mode: str
     """
-    glTF alphaMode of base_color.a and of the base colour texture's alpha: "opaque" (the default)
-    ignores the alpha, "mask" cuts out below alpha_cutoff, "blend" keeps it as a stochastic
-    coverage.
+    glTF alphaMode of base_color.a and of the base colour texture's alpha: "blend" (the default
+    for a new RenderMaterial) keeps it as stochastic coverage, "opaque" ignores the alpha
+    (including imported glTF OPAQUE materials), "mask" cuts out below alpha_cutoff.
     """
     base_color: typing.Annotated[list[float], pybind11_stubgen.typing_ext.FixedSize(4)]
     """RGBA base colour; the alpha channel is the geometry coverage (cut-out), not transparency."""

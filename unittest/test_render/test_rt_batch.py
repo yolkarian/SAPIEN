@@ -609,5 +609,68 @@ class TestBatchPointCloud(unittest.TestCase):
         self.assertGreater(float(center[0]), float(center[1]) + 0.3)
 
 
+class TestBatchAlphaShadows(unittest.TestCase):
+    """`rt_batch` applies the material alpha mode both to the camera's coverage and to shadow
+    rays: a MASK cut-out must not cast a shadow, and a BLEND surface covers its alpha fraction."""
+
+    def _ground_colour(self, occluder: "sapien.render.RenderMaterial | None") -> np.ndarray:
+        scene = make_scene(ambient=0.0)
+        scene.add_ground(0.0)
+        if occluder is not None:
+            builder = scene.create_actor_builder()
+            builder.add_box_visual(half_size=[0.3, 0.3, 0.05], material=occluder)
+            builder.set_initial_pose(sapien.Pose([0.0, 0.0, 0.6]))
+            builder.build_kinematic()
+        scene.add_directional_light([0.0, 0.0, -1.0], [3.0, 3.0, 3.0], shadow=True)
+        config = sapien.render.RenderConfig("rt_batch", preset="lambert")
+        config["shadows"] = True
+        config["spp"] = 4
+        camera = scene.add_camera(
+            "camera", SIZE, SIZE, 1.0, 0.05, 20.0, render_config=config)
+        camera.entity.pose = sapien.Pose([-2.5, 0.0, 1.5], [0.9637, 0.0, 0.2669, 0.0])
+        group, camera_group = render_group([camera], ["Color"])
+        try:
+            group.update_render()
+            camera_group.take_picture()
+            colour = picture(camera_group, "Color")[0]
+        finally:
+            group.close()
+            scene.close()
+        return colour
+
+    @staticmethod
+    def _patch(colour: np.ndarray) -> float:
+        return float(colour[SIZE // 2 - 4:SIZE // 2 + 4,
+                            SIZE // 2 - 4:SIZE // 2 + 4, :3].mean())
+
+    def test_a_mask_cut_out_does_not_cast_a_shadow(self) -> None:
+        # the base colour factor is opaque; the texture's alpha cuts every texel out under MASK
+        pixels = np.zeros((2, 2, 4), np.uint8)
+        pixels[..., :3] = 255
+        mask = sapien.render.RenderMaterial(base_color=[1.0, 1.0, 1.0, 1.0], roughness=1.0)
+        mask.alpha_mode = "mask"
+        mask.base_color_texture = sapien.render.RenderTexture2D(pixels, "R8G8B8A8Unorm")
+        with_mask = self._patch(self._ground_colour(mask))
+        clear = self._patch(self._ground_colour(None))
+        self.assertGreater(clear, 30.0)
+        self.assertGreater(with_mask, 0.8 * clear,
+                           f"a fully cut-out MASK surface must not shadow (clear={clear}, "
+                           f"masked={with_mask})")
+
+    def test_a_blend_surface_covers_only_its_alpha_fraction(self) -> None:
+        blend = sapien.render.RenderMaterial(base_color=[1.0, 1.0, 1.0, 0.5], roughness=1.0)
+        blend.alpha_mode = "blend"
+        half = self._patch(self._ground_colour(blend))
+        clear = self._patch(self._ground_colour(None))
+        self.assertGreater(clear, 30.0)
+        # half the shadow samples pass through: the patch keeps a large part of the light
+        self.assertGreater(half, 0.25 * clear,
+                           f"a 50% BLEND surface must pass half the shadow rays "
+                           f"(clear={clear}, blend={half})")
+        self.assertLess(half, 0.95 * clear,
+                        f"a 50% BLEND surface must still block some shadow rays "
+                        f"(clear={clear}, blend={half})")
+
+
 if __name__ == "__main__":
     unittest.main()

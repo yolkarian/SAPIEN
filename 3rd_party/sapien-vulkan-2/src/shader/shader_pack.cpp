@@ -29,7 +29,10 @@ ShaderPack::ShaderPack(std::string const &dirname, ShaderDefines const &defines)
     mShadowPass = std::make_shared<ShadowPassParser>();
     mShadowPass->setDefines(defines);
     mShadowPass->setName("Shadow");
-    futures.push_back(mShadowPass->loadGLSLFilesAsync((path / "shadow.vert").string(), ""));
+    auto vsFile = path / "shadow.vert";
+    auto fsFile = path / "shadow.frag";
+    futures.push_back(mShadowPass->loadGLSLFilesAsync(
+        vsFile.string(), check_file(fsFile) ? fsFile.string() : ""));
   }
 
   // point shadow pass

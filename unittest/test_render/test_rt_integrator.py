@@ -829,6 +829,23 @@ class MaterialEdits(unittest.TestCase):
         for camera in cameras:
             np.testing.assert_allclose(self.centre(camera), [0, 1, 0], atol=0.02)
 
+    def test_a_texture_and_environment_change_take_effect_in_the_same_frame(self) -> None:
+        """A renderer rebuild must not leave the new texture out of the frame that triggered it."""
+        material = sapien.render.RenderMaterial(emission=[1, 1, 1, 1], base_color=[0, 0, 0, 1])
+        (camera,) = self.box(material)
+        self.centre(camera)
+        pixels = np.zeros((2, 2, 4), np.uint8)
+        pixels[:] = [0, 255, 0, 255]
+        material.emission_texture = sapien.render.RenderTexture2D(pixels, "R8G8B8A8Unorm")
+        # Environment replacement forces RTRenderer::prepareRender's rebuild path without a
+        # scene-topology change. It must not defer the texture repack to the next frame.
+        scene = camera.entity.scene
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "black.exr"
+            write_exr(path, np.zeros((4, 8, 3), np.float32))
+            scene.set_environment_map(str(path))
+            np.testing.assert_allclose(self.centre(camera), [0, 1, 0], atol=0.02)
+
     def test_an_edit_waits_for_another_cameras_frame_in_flight(self) -> None:
         """Camera B's long frame is still tracing when the emission turns blue and camera A of
         the same scene renders, rewriting the scene's material table. B's frame must stay red:

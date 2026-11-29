@@ -17,8 +17,25 @@ void ShadowPassParser::reflectSPV() {
     throw std::runtime_error("[vert]" + std::string(err.what()));
   }
 
+  // The fragment stage is optional: without one the pass is the classic vertex-only shadow pass.
+  // With one, it merges its sets with the vertex stage's so the same per-draw data (instance and
+  // material offsets, textures[]) is visible to both.
+  std::vector<DescriptorSetDescription> fragDesc;
+  if (!mFragSPVCode.empty()) {
+    spirv_cross::Compiler fragComp(mFragSPVCode);
+    try {
+      for (uint32_t i = 0; i < 4; ++i) {
+        fragDesc.push_back(getDescriptorSetDescription(fragComp, i));
+      }
+    } catch (std::runtime_error const &err) {
+      throw std::runtime_error("[frag]" + std::string(err.what()));
+    }
+  }
+
   for (uint32_t i = 0, stop = false; i < 4; ++i) {
-    if (vertDesc[i].type == UniformBindingType::eNone) {
+    bool hasVert = vertDesc[i].type != UniformBindingType::eNone;
+    bool hasFrag = !fragDesc.empty() && fragDesc[i].type != UniformBindingType::eNone;
+    if (!hasVert && !hasFrag) {
       stop = true;
       continue;
     }
@@ -26,7 +43,13 @@ void ShadowPassParser::reflectSPV() {
       throw std::runtime_error("shadow: descriptor sets should use "
                                "consecutive integers starting from 0");
     }
-    mDescriptorSetDescriptions.push_back(vertDesc[i]);
+    if (!hasVert) {
+      mDescriptorSetDescriptions.push_back(fragDesc[i]);
+    } else if (!hasFrag) {
+      mDescriptorSetDescriptions.push_back(vertDesc[i]);
+    } else {
+      mDescriptorSetDescriptions.push_back(vertDesc[i].merge(fragDesc[i]));
+    }
   }
   validate();
 }
@@ -127,10 +150,18 @@ vk::UniquePipeline ShadowPassParser::createPipeline(
   auto vsm = device.createShaderModuleUnique(
       {{}, mVertSPVCode.size() * sizeof(uint32_t), mVertSPVCode.data()});
 
-  std::array<vk::PipelineShaderStageCreateInfo, 1>
-      pipelineShaderStageCreateInfos{vk::PipelineShaderStageCreateInfo(
-          vk::PipelineShaderStageCreateFlags(),
-          vk::ShaderStageFlagBits::eVertex, vsm.get(), "main", nullptr)};
+  std::vector<vk::PipelineShaderStageCreateInfo> pipelineShaderStageCreateInfos{
+      vk::PipelineShaderStageCreateInfo(vk::PipelineShaderStageCreateFlags(),
+                                        vk::ShaderStageFlagBits::eVertex, vsm.get(), "main",
+                                        nullptr)};
+  vk::UniqueShaderModule fsm;
+  if (!mFragSPVCode.empty()) {
+    fsm = device.createShaderModuleUnique(
+        {{}, mFragSPVCode.size() * sizeof(uint32_t), mFragSPVCode.data()});
+    pipelineShaderStageCreateInfos.emplace_back(vk::PipelineShaderStageCreateFlags(),
+                                                vk::ShaderStageFlagBits::eFragment, fsm.get(),
+                                                "main", nullptr);
+  }
 
   // vertex input
   auto vertexInputBindingDescriptions =

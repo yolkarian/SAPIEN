@@ -47,7 +47,9 @@ struct Material {
   int twoSided;      // both faces visible (cull mode none)
   int alphaMode;     // base_color.a: 0 OPAQUE (ignored), 1 MASK, 2 BLEND (stochastic coverage)
   float alphaCutoff; // MASK threshold
-  int padding3;
+  // 1 when base_color (factor and texture) tints transmitted light (glTF transmission); kept
+  // apart from transmissionColor, which is the volume attenuation colour
+  int transmissionTintByBaseColor;
   vec4 reserved[13];
 };
 

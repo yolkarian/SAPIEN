@@ -108,10 +108,11 @@ camera.
   the way out, are left to BSDF sampling.
 - **Shadows.** A shadow ray crossing a surface keeps the part the surface lets through: the
   part its base-colour alpha and the object's `transparency` leave uncovered, plus the
-  covered part's `transmission`, tinted by `transmission_color`. A sheer or transmissive
-  occluder casts a lighter, possibly coloured shadow; point clouds block light. Set
-  `body.cast_shadow = False` on a `RenderBodyComponent` to make shadow rays and shadow maps
-  ignore an object (in both ray tracing and rasterization). It stays visible, also in
+  covered part's `transmission`, tinted by `transmission_color` or, for an imported glTF
+  material with `KHR_materials_transmission`, by its base colour texture. A sheer or
+  transmissive occluder casts a lighter, possibly coloured shadow; point clouds block light.
+  Set `body.cast_shadow = False` on a `RenderBodyComponent` to make shadow rays and shadow
+  maps ignore an object (in both ray tracing and rasterization). It stays visible, also in
   reflections and through glass, and paths that bounce into it still hit it, so it still
   darkens ambient light and the BSDF-sampled part of environment light.
 - **Russian roulette** (`russianRoulette`) is on by default: after
@@ -174,13 +175,19 @@ OpenPBR Surface 1.1 parameters. The parameters `base_color`, `roughness`
 and shading.
 
 `base_color`'s alpha channel is geometry coverage, not transparency, and
-`alpha_mode` decides what it means: `"opaque"` (the default, and what an imported
-glTF OPAQUE material gets) ignores it, `"mask"` cuts the surface out below
-`alpha_cutoff`, and `"blend"` keeps it as a stochastic coverage. A texture's alpha
-follows the same mode. Glass is made with `transmission`, and
-`transmission_color` with `transmission_depth` tints light over distance.
-`two_sided` (glTF `doubleSided`) makes the ray tracers show a mesh's back faces and
-let them cast shadows; a one-sided open sheet still blocks what lies behind it. `specular_weight` scales the
+`alpha_mode` decides what it means: `"blend"` is the default for materials created
+in Python/C++, `"opaque"` ignores alpha (and is what an imported glTF OPAQUE
+material gets), `"mask"` cuts the surface out below `alpha_cutoff`, and
+`"blend"` keeps it as a stochastic coverage. A texture's alpha follows the same
+mode. Glass is made with `transmission`, and `transmission_color` with
+`transmission_depth` tints light over distance. An imported glTF material with
+`KHR_materials_transmission` is tinted by its whole base colour, texture included,
+following the extension; `transmission_color` and its depth still describe a
+volume's attenuation. `two_sided` (glTF `doubleSided`)
+makes the ray tracers show a mesh's back faces and lets them cast shadows from
+both faces; a one-sided mesh is invisible from its back face for both path and
+shadow rays, so a sheet that should cast shadows from either side must be
+two-sided. `specular_weight` scales the
 normal-incidence reflectance of `ior`; the removed `specular` parameter s is
 `2*s` here at `ior=1.5` for dielectrics, while metals keep `specular_weight=1`
 (their reflectance is `base_color` scaled by `specular_weight`, at most 1).

@@ -168,6 +168,33 @@ class TestGpuScene(unittest.TestCase):
         np.testing.assert_allclose(color[SIZE // 2 + 10, SIZE // 2 + 10], [0.84, 0.32, 0], atol=0.05)
         np.testing.assert_allclose(color[SIZE // 2 - 10, SIZE // 2 - 10], [0.16, 0.32, 0.68], atol=0.05)
 
+    def test_custom_property_edit_after_group_gpu_init_reaches_shader(self) -> None:
+        if torch is None or not torch.cuda.is_available():
+            self.skipTest("grouped pictures require CUDA-enabled Torch")
+        config = self._custom_pack(
+            "struct CustomObjectData { float gain; };",
+            "outColor = vec4(customObjectData[instance.customDataIndex].gain, 0, 0, 1);",
+        )
+        scene, camera = _scene_with_camera(config)
+        body = _box(scene, 0.8, [1, 1, 1, 1])
+        body.set_property("gain", 0.25)
+        group = sapien.render.RenderSystemGroup([scene.render_system])
+        camera_group = group.create_camera_group([camera], ["Color"])
+        try:
+            group.gpu_init()
+            group.update_render()
+            camera_group.take_picture()
+            before = torch.from_dlpack(camera_group.get_picture_cuda("Color")).cpu().numpy()[0]
+            body.set_property("gain", 0.75)
+            group.update_render()
+            camera_group.take_picture()
+            after = torch.from_dlpack(camera_group.get_picture_cuda("Color")).cpu().numpy()[0]
+        finally:
+            group.close()
+            scene.close()
+        self.assertAlmostEqual(float(before[SIZE // 2, SIZE // 2, 0]), 0.25, delta=0.01)
+        self.assertAlmostEqual(float(after[SIZE // 2, SIZE // 2, 0]), 0.75, delta=0.01)
+
     @unittest.skipUnless(torch is not None and torch.cuda.is_available(),
                          "requires a CUDA device and CUDA-enabled Torch")
     def test_material_edit_after_gpu_init(self) -> None:

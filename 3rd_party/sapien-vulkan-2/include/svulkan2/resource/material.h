@@ -11,6 +11,11 @@ namespace resource {
  *  (svulkan2/scene/material_data.h) and upload the textures to their devices. */
 class SVMaterial {
 public:
+  /** The effective geometry coverage of the surface: 1 when the material covers the whole
+   *  surface, 0 when its alpha mode cuts it out entirely, otherwise the alpha of a blended
+   *  surface. Renderers route a draw by it (0 skips the draw, 1 keeps the opaque pass, in
+   *  between needs the translucent pass); 0 and 1 say nothing about per-texel coverage, so a
+   *  MASK material whose texture has holes still reports 1. */
   virtual float getOpacity() const = 0;
 
   virtual ~SVMaterial() = default;
@@ -138,6 +143,14 @@ public:
   AlphaModeInt getAlphaMode() const { return mAlphaMode; }
   void setAlphaCutoff(float cutoff) { mAlphaCutoff = cutoff; changed(); }
   float getAlphaCutoff() const { return mAlphaCutoff; }
+  /** 1 when base_color (factor and texture) tints transmitted light, glTF
+   *  KHR_materials_transmission's behaviour; 0 for OpenPBR's transmission_color and volume
+   *  attenuation only. */
+  void setTransmissionTintByBaseColor(bool tint) {
+    mTransmissionTintByBaseColor = tint;
+    changed();
+  }
+  bool getTransmissionTintByBaseColor() const { return mTransmissionTintByBaseColor; }
   /** 1 when both faces are visible (cull mode none) */
   int getTwoSided() const { return getCullMode() == vk::CullModeFlagBits::eNone ? 1 : 0; }
 
@@ -148,7 +161,11 @@ public:
     return mBuffer.textureTransforms.at(slot);
   }
 
-  inline float getOpacity() const override { return mBuffer.baseColor.a; }
+  /** The coverage of the base colour alpha under the alpha mode: OPAQUE covers the whole surface
+   *  (base_color.a is ignored), MASK cuts out the base colour alpha below alphaCutoff and keeps
+   *  the rest, BLEND keeps the alpha as a stochastic coverage. Only the base colour factor is
+   *  known here; the base colour texture's alpha is per texel and cannot cut out the draw. */
+  float getOpacity() const override;
   void setCullMode(vk::CullModeFlagBits cullMode) override;
 
   inline Buffer const &getBuffer() const { return mBuffer; }
@@ -170,6 +187,7 @@ private:
   std::array<std::shared_ptr<SVTexture>, eTextureSlotCount> mTextures;
   AlphaModeInt mAlphaMode{eAlphaBlend};
   float mAlphaCutoff{0.5f};
+  bool mTransmissionTintByBaseColor{false};
 
   /** every edit bumps the process-wide version renderers compare to repack their tables */
   void changed();
