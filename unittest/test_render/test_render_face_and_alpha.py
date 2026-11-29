@@ -54,11 +54,12 @@ def write_mesh(directory: str, name: str, content: str) -> Path:
     return path
 
 
-def rt_config(pack: str = "rt", spp: int = 16) -> "sapien.render.RenderConfig":
+def rt_config(pack: str = "rt", spp: int = 16,
+              depth: int = 4) -> "sapien.render.RenderConfig":
     config = sapien.render.RenderConfig(pack)
     config["spp"] = spp
     if "maxDepth" in config:
-        config["maxDepth"] = 4
+        config["maxDepth"] = depth
     config.denoiser = "none"
     return config
 
@@ -283,7 +284,9 @@ class TestRayTracingConsistency(unittest.TestCase):
                         ),
                     )
                     emitter.build_kinematic().set_pose(sapien.Pose([0, 0, 2]))
-                    cfg = rt_config("rt", spp=32)
+                    # the three estimators agree only up to Monte Carlo noise: 128 spp brings
+                    # their spread under 1% (32 spp leaves about 10%)
+                    cfg = rt_config("rt", spp=128)
                     cfg["lightSampling"] = mode
                     camera = scene.add_camera(
                         "camera", SIZE, SIZE, 1.2, 0.05, 20, render_config=cfg
@@ -309,6 +312,7 @@ class TestRayTracingConsistency(unittest.TestCase):
             wall.add_box_visual(half_size=[0.05, 2, 2], material=[0.8, 0.8, 0.8, 1])
             wall_actor = wall.build_kinematic()
             wall_actor.set_pose(sapien.Pose([2, 0, 0]))
+            wall_id = wall_actor.per_scene_id
             transparent = sapien.render.RenderMaterial(base_color=[1, 1, 1, 0])
             transparent.alpha_mode = "blend"
             transparent.two_sided = True
@@ -323,7 +327,7 @@ class TestRayTracingConsistency(unittest.TestCase):
             depth = camera.get_picture("Depth")
             segmentation = camera.get_picture("Segmentation")
         self.assertAlmostEqual(float(depth[SIZE // 2, SIZE // 2]), 4.95, delta=0.02)
-        self.assertEqual(int(segmentation[SIZE // 2, SIZE // 2, 1]), wall_actor.per_scene_id)
+        self.assertEqual(int(segmentation[SIZE // 2, SIZE // 2, 1]), wall_id)
 
 
 class TestShadowCatcherGeometricAovs(unittest.TestCase):
