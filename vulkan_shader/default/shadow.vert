@@ -23,7 +23,11 @@ layout(location = 2) in vec2 uv;
 layout(location = 3) in vec3 tangent;
 layout(location = 4) in vec3 bitangent;
 
+// the material's UV, so the fragment stage can sample its base colour texture alpha
+layout(location = 0) out vec2 outUV;
+
 void main() {
+  outUV = uv;
   gl_Position = lightBuffer.projectionMatrix * lightBuffer.viewMatrix *
                 transforms[instance.transformIndex] * vec4(position, 1.f);
 }

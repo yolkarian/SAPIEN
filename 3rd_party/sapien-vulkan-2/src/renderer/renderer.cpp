@@ -841,26 +841,8 @@ void Renderer::prepareRender(scene::Camera &camera) {
       }
     }
 
-    // A camera group that trims its targets to passes without the scene set draws no shadows, so
-    // the limits of the built-in shadow pass do not apply to it (needsShadowPass() is false).
-    if (mShaderPack->getShadowPass() &&
-        (!mShaderPackInstance || mShaderPackInstance->needsShadowPass())) {
-      if (mDirectionalLightShadowSizes.size() > mShaderPack->getMaxDirectionalShadowCount()) {
-        throw std::runtime_error("The scene contains too many directional "
-                                 "lights that cast shadows.");
-      }
-      if (mPointLightShadowSizes.size() > mShaderPack->getMaxPointShadowCount()) {
-        throw std::runtime_error("The scene contains too many point "
-                                 "lights that cast shadows.");
-      }
-      if (mSpotLightShadowSizes.size() > mShaderPack->getMaxSpotShadowCount()) {
-        throw std::runtime_error("The scene contains too many spot "
-                                 "lights that cast shadows.");
-      }
-      if (mTexturedLightShadowSizes.size() > mShaderPack->getMaxTexturedShadowCount()) {
-        throw std::runtime_error("The scene contains too many textured lights.");
-      }
-    }
+    // Shadow limits are properties of the newly selected pass graph, not of the previous
+    // instance. A group trimmed to Albedo/other non-lighting targets has no shadow pass.
 
     // the light counts size the scene set's light arrays and the shaders' loops; changing one
     // rebuilds the pipelines and the light buffers
@@ -893,6 +875,24 @@ void Renderer::prepareRender(scene::Camera &camera) {
     rebuilt = true;
 
     preparePipelines();
+
+    if (mShaderPackInstance->needsShadowPass()) {
+      if (mDirectionalLightShadowSizes.size() > mShaderPack->getMaxDirectionalShadowCount()) {
+        throw std::runtime_error("The scene contains too many directional "
+                                 "lights that cast shadows.");
+      }
+      if (mPointLightShadowSizes.size() > mShaderPack->getMaxPointShadowCount()) {
+        throw std::runtime_error("The scene contains too many point "
+                                 "lights that cast shadows.");
+      }
+      if (mSpotLightShadowSizes.size() > mShaderPack->getMaxSpotShadowCount()) {
+        throw std::runtime_error("The scene contains too many spot "
+                                 "lights that cast shadows.");
+      }
+      if (mTexturedLightShadowSizes.size() > mShaderPack->getMaxTexturedShadowCount()) {
+        throw std::runtime_error("The scene contains too many textured lights.");
+      }
+    }
 
     prepareRenderTargets(mWidth, mHeight);
     if (mShaderPackInstance->needsShadowPass()) {

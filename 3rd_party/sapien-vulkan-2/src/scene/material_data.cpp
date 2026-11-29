@@ -14,6 +14,7 @@ GpuMaterial packMaterial(resource::SVMetallicMaterial const &material,
   record.twoSided = material.getTwoSided();
   record.alphaMode = static_cast<int32_t>(material.getAlphaMode());
   record.alphaCutoff = material.getAlphaCutoff();
+  record.transmissionTintByBaseColor = material.getTransmissionTintByBaseColor() ? 1 : 0;
   return record;
 }
 

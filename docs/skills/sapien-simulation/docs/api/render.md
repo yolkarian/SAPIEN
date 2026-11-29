@@ -311,7 +311,7 @@ textured light rejects `texture=None` without mutation; detached lights accept i
 | Member | Type | Use | Notes |
 |---|---|---|---|
 | `alpha_cutoff` | `float` |  | The alpha threshold of "mask" (glTF alphaCutoff, 0.5 by default). |
-| `alpha_mode` | `str` |  | glTF alphaMode of base_color.a and of the base colour texture's alpha: "opaque" (the default) ignores the alpha, "mask" cuts out below alpha_cutoff, "blend" keeps it as a stochastic coverage. |
+| `alpha_mode` | `str` |  | glTF alphaMode of base_color.a and of the base colour texture's alpha: "blend" (the default for a new RenderMaterial) keeps it as stochastic coverage, "opaque" ignores the alpha (including imported glTF OPAQUE materials), "mask" cuts out below alpha_cutoff. |
 | `base_color` | `Annotated[list[float], FixedSize(4)]` |  | RGBA base colour; the alpha channel is the geometry coverage (cut-out) in "mask"/"blend" alpha modes, not transparency. |
 | `base_color_texture` | `RenderTexture2D \| None` |  |  |
 | `base_weight` | `float` |  | OpenPBR base_weight. |

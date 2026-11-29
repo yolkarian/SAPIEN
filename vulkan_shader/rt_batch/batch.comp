@@ -43,13 +43,16 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 // Hard shadow rays: the first MAX_SHADOW_LIGHTS lights that face a surface point (in light
 // order: point, directional, spot, parallelogram) get one shadow ray each per sample; later
-// lights light it unshadowed.
+// lights light it unshadowed. A shadow ray passes the uncovered part of a surface -- the MASK
+// cut-outs and the BLEND alpha -- and its covered part blocks it: shadows are hard and uncoloured,
+// so transmission lets no light through and any covered surface blocks from either side.
 #if defined(SHADOWS) && !defined(MAX_SHADOW_LIGHTS)
 #define MAX_SHADOW_LIGHTS 4
 #endif
 
 #include "../common/scene_structs.glsl"
 #include "../common/rt_geometry.glsl"
+#include "../common/rt_random.glsl"
 #include "../common/light_data.glsl"
 #include "../common/rt_point.glsl"
 #include "../common/openpbr.glsl"
@@ -103,6 +106,25 @@ layout(push_constant) uniform Constants {
 // environment of the camera row this invocation renders; set first thing in main()
 int envIndex;
 
+// The pixel and sample every stochastic alpha decision of this invocation belongs to; set per
+// sample in main(). The decisions are a pure function of them and the triangle, so a frame
+// always renders the same picture.
+uint pixelSeed;
+int sampleIndex;
+
+// Streams of the stochastic alpha decisions: the camera's geometry coverage and a shadow ray's
+// pass-through. A triangle covers the same fraction of pixels in both, drawn independently.
+#define BATCH_CAMERA_COVERAGE_STREAM 0u
+#define BATCH_SHADOW_COVERAGE_STREAM 1u
+
+/** Uniform [0, 1) decision for one (pixel, sample, triangle, stream): a camera coverage pass and
+ *  a shadow pass draw independent decisions, but either repeats a frame exactly. */
+float batchCoverageDecision(int instance, int primitive, uint stream) {
+  uint hash = tea(uint(instance), uint(primitive) ^ (stream * 0x9E3779B9u));
+  hash ^= tea(uint(pixelSeed), uint(sampleIndex) * 0x85EBCA6Bu);
+  return float(hash & 0x00FFFFFFu) / float(0x01000000);
+}
+
 // ---------------------------------------------------------------------------------------
 // scene set: set 1, bindings resolved by name by the renderer
 layout(set = 1, binding = 0) uniform accelerationStructureEXT tlas[];
@@ -144,6 +166,19 @@ layout(std430, set = 1, binding = 10) readonly buffer Vertices {
 layout(set = 1, binding = 11) readonly buffer Indices {
   uint i[];
 } indices[];
+
+/** the triangle's interpolated UV; `barycentrics` are the ray query's (w1, w2) */
+vec2 interpolateTriangleUV(uint geometryIndex, int primitive, vec2 barycentrics) {
+  uint v0 = indices[nonuniformEXT(geometryIndex)].i[3 * primitive + 0];
+  uint v1 = indices[nonuniformEXT(geometryIndex)].i[3 * primitive + 1];
+  uint v2 = indices[nonuniformEXT(geometryIndex)].i[3 * primitive + 2];
+  Vertex a = vertices[nonuniformEXT(geometryIndex)].v[v0];
+  Vertex b = vertices[nonuniformEXT(geometryIndex)].v[v1];
+  Vertex c = vertices[nonuniformEXT(geometryIndex)].v[v2];
+  float w0 = 1.0 - barycentrics.x - barycentrics.y;
+  return vec2(a.u, a.v) * w0 + vec2(b.u, b.v) * barycentrics.x +
+         vec2(c.u, c.v) * barycentrics.y;
+}
 
 layout(set = 1, binding = 12) readonly buffer PointLights {
   PointLight l[];
@@ -418,11 +453,15 @@ Surface traceScene(int envIndex, vec3 origin, vec3 direction, float tMin) {
       surface.hit = true;
       surface.geometricNormal = worldGeometricNormal;
       surface.normal = worldShadingNormal;
-      float alpha = shadeTriangleMaterial(materialIndex, uv, surface);
-      // alpha mask: a texel below half opacity lets the ray through, deterministically. The
-      // coverage already follows the material's alpha mode (OPAQUE ignores the alpha, MASK cuts
-      // out below alphaCutoff, BLEND is sampled like the ray tracers do).
-      if (alpha < 0.5) {
+      float coverage = shadeTriangleMaterial(materialIndex, uv, surface);
+      // The material's alpha mode turned alpha into a geometry coverage. OPAQUE is 1, MASK is 0 or
+      // 1 at alphaCutoff; BLEND keeps a fraction, so draw it stochastically from the pixel,
+      // sample and triangle so the frame is deterministic and the picture converges to it.
+      if (coverage <= 0.0) {
+        continue;
+      }
+      if (coverage < 1.0 &&
+          batchCoverageDecision(instanceId, primitive, BATCH_CAMERA_COVERAGE_STREAM) >= coverage) {
         continue;
       }
 
@@ -502,20 +541,63 @@ Surface traceScene(int envIndex, vec3 origin, vec3 direction, float tMin) {
   return best;
 }
 
-/** 1 when `origin` reaches along `direction` without hitting anything, 0 when blocked */
+/** 1 when `origin` reaches along `direction` without hitting anything, 0 when blocked.
+ *
+ *  Candidates are resolved one by one, not with the opaque flag: a shadow ray passes the
+ *  uncovered part of a surface (OPAQUE is always covered, MASK cut-outs and BLEND fractions are
+ *  drawn from BATCH_SHADOW_COVERAGE_STREAM). Shadow rays are hard and uncoloured, so a covered
+ *  surface blocks from either side and transmission lets no light through. */
 float lit(int envIndex, vec3 origin, vec3 direction, float tMax) {
   if (tMax <= 0.001) {
     return 1.0;
   }
   rayQueryEXT query;
-  rayQueryInitializeEXT(query, tlas[nonuniformEXT(envIndex)],
-                        gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT, 0x02, origin,
+  rayQueryInitializeEXT(query, tlas[nonuniformEXT(envIndex)], gl_RayFlagsNoneEXT, 0x02, origin,
                         0.001, direction, tMax);
   while (rayQueryProceedEXT(query)) {
+    int instanceId = rayQueryGetIntersectionInstanceIdEXT(query, false);
+    int customIndex = rayQueryGetIntersectionInstanceCustomIndexEXT(query, false);
+    int primitive = rayQueryGetIntersectionPrimitiveIndexEXT(query, false);
+    int geometry = rayQueryGetIntersectionGeometryIndexEXT(query, false);
+    BatchEnvironment environment = environments.e[envIndex];
+    Object object = objects.o[environment.objectOffset + instanceId];
+    if (object.transparency > 0.99) {
+      continue;
+    }
+    if (rayQueryGetIntersectionTypeEXT(query, false) ==
+        gl_RayQueryCandidateIntersectionAABBEXT) {
+      // point spheres: opaque for a shadow ray, as the old all-opaque query treated them
+      return 0.0;
+    }
+    int instance = environment.geometryInstanceOffset + customIndex + geometry;
+    uint geometryIndex = geometryInstances.i[instance].geometryIndex;
+    uint materialIndex = geometryInstances.i[instance].materialIndex;
+    Material material = materials.m[materialIndex];
+    // the camera trace ignores the back face of an opaque one-sided material; a shadow ray does too
+    bool inside = !rayQueryGetIntersectionFrontFaceEXT(query, false);
+    bool backFaceVisible = material.thinWalled != 0 || material.twoSided != 0;
+    if (inside && material.transmissionWeight < 1e-4 && material.transmissionTexture < 0 &&
+        !backFaceVisible) {
+      continue;
+    }
+    vec2 barycentrics = rayQueryGetIntersectionBarycentricsEXT(query, false);
+    vec2 uv = interpolateTriangleUV(geometryIndex, primitive, barycentrics);
+    float texelAlpha = 1.0;
+    if (material.baseColorTexture >= 0) {
+      texelAlpha = texture(textures[nonuniformEXT(material.baseColorTexture)],
+                           materialUV(material.textureTransforms[0], uv)).a;
+    }
+    float coverage =
+        materialCoverage(material, texelAlpha) * (1.0 - clamp(object.transparency, 0.0, 1.0));
+    if (coverage <= 0.0 ||
+        (coverage < 1.0 &&
+         batchCoverageDecision(instanceId, primitive, BATCH_SHADOW_COVERAGE_STREAM) >=
+             coverage)) {
+      continue;
+    }
+    return 0.0;
   }
-  return rayQueryGetIntersectionTypeEXT(query, true) == gl_RayQueryCommittedIntersectionNoneEXT
-             ? 1.0
-             : 0.0;
+  return 1.0;
 }
 
 #ifdef SHADING_LIGHTING
@@ -690,7 +772,9 @@ void main() {
   bool anyHit = false;
 
   int samples = clamp(spp, 1, BATCH_MAX_SPP);
+  pixelSeed = uint(id.y * width + id.x);
   for (int s = 0; s < samples; ++s) {
+    sampleIndex = s;
     // one sample reads the pixel centre, exactly like a rasterizer's pixel; more samples spread
     // a fixed Halton(2, 3) pattern over the pixel
     vec2 offset = samples == 1 ? vec2(0.5) : haltonSample(s);

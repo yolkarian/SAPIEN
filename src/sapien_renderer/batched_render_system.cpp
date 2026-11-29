@@ -579,10 +579,11 @@ void BatchedCamera::internalUploadDirtyCameraState() {
     }
     // For GPU-posed RT cameras ('cuda' or 'entity'), upload only projection matrices and size so
     // the GPU-owned viewMatrix / prevViewMatrix used by MotionVector are not overwritten with the
-    // stale CPU pose from gpu_init().
+    // stale CPU pose from gpu_init(). Static cameras need the full one-time settling upload:
+    // their pose is sealed, and projection-only would leave prevViewMatrix stale forever.
     if (mBatchRenderer) {
       mBatchRenderer->uploadCpuCameraState(*cam);
-    } else if (cam->getPoseMode() != CameraPoseMode::eCpu) {
+    } else if (cam->getPoseMode() == CameraPoseMode::eCuda || cam->getGpuBatchedPoseIndex() >= 0) {
       if (auto *rt = dynamic_cast<svulkan2::renderer::RTRenderer *>(&cam->getInternalRenderer())) {
         rt->uploadCpuCameraProjection(cam->getInternalCamera());
       } else {
@@ -677,6 +678,13 @@ void BatchedCamera::takePicture() {
     }
     if (needsReRecord || currentImages != mRecordedCopyImages) {
       recordGroupedRasterCommands();
+    }
+    // The command buffer stays recorded, but its per-draw instance/custom-data buffers are CPU
+    // memory. The previous frame has drained above, so refresh legal metadata edits without
+    // touching CUDA-owned transforms or camera buffers.
+    for (auto &cam : mCameras) {
+      static_cast<svulkan2::renderer::Renderer &>(cam->getInternalRenderer())
+          .uploadGroupedInstanceData();
     }
     uint64_t nextFrame = mFrameCounter + 1;
 #ifdef SAPIEN_CUDA

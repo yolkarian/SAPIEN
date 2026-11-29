@@ -364,6 +364,32 @@ class RtGroupedMotionVector(unittest.TestCase):
         assert box.any()
         return motion[0][box].mean(axis=0)
 
+    def test_static_pose_is_settled_at_initialization(self) -> None:
+        # The helper creates a group immediately, so construct the same scene explicitly to move
+        # the camera after the last scene update and before gpu_init().
+        scene = sapien.Scene([sapien.physx.PhysxCpuSystem(), sapien.render.RenderSystem()])
+        scene.set_ambient_light([0.2] * 3)
+        builder = scene.create_actor_builder()
+        builder.add_box_visual(half_size=[0.4] * 3,
+                               material=sapien.render.RenderMaterial(base_color=[0.7, 0.3, 0.3, 1]))
+        builder.build_kinematic()
+        camera = scene.add_camera("camera", SIZE, SIZE, 1.0, 0.1, 20.0,
+                                  render_config=rt_config(spp=1, depth=1))
+        camera.entity.pose = sapien.Pose([-3.0, 0.0, 0.0])
+        scene.update_render()
+        camera.entity.pose = sapien.Pose([-3.0, -0.4, 0.0])
+        group = sapien.render.RenderSystemGroup([scene.render_system])
+        camera_group = group.create_camera_group([camera], ["MotionVector", "Segmentation"])
+        try:
+            group.gpu_init()
+            for _ in range(3):
+                group.update_render()
+                camera_group.take_picture()
+                np.testing.assert_allclose(self._box_motion(camera_group), 0.0, atol=1e-4)
+        finally:
+            group.close()
+            scene.close()
+
     def test_cuda_pose_motion_is_measured_from_the_previous_frame(self) -> None:
         scene, group, camera_group, camera = self._scene_and_group("cuda")
         try:

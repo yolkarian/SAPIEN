@@ -1256,8 +1256,9 @@ version moved; an unchanged version means zero per-frame light uploads.)doc")
       .def_property("alpha_mode", &SapienRenderMaterial::getAlphaMode,
                     &SapienRenderMaterial::setAlphaMode,
                     "glTF alphaMode of base_color.a and of the base colour texture's alpha: "
-                    "\"opaque\" (the default) ignores the alpha, \"mask\" cuts out below "
-                    "alpha_cutoff, \"blend\" keeps it as a stochastic coverage.")
+                    "\"blend\" (the default for a new material) keeps it as stochastic coverage, "
+                    "\"opaque\" ignores the alpha (including imported glTF OPAQUE materials), "
+                    "\"mask\" cuts out below alpha_cutoff.")
       .def("get_alpha_mode", &SapienRenderMaterial::getAlphaMode)
       .def("set_alpha_mode", &SapienRenderMaterial::setAlphaMode, py::arg("mode"))
       .def_property("alpha_cutoff", &SapienRenderMaterial::getAlphaCutoff,

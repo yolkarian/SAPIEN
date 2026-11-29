@@ -4,6 +4,12 @@
 namespace svulkan2 {
 namespace shader {
 
+/** The shadow-map pass of a raster pack: a vertex stage that projects the mesh into the light's
+ *  view, plus an optional fragment stage. Without one the pass writes depth for every triangle
+ *  (the classic vertex-only shadow pass). With one, a pack can cut fragments out (alpha-tested
+ *  coverage), e.g. by sampling the base colour texture of the drawn material; the fragment stage
+ *  may read the same scene-wide set as the vertex stage, which the renderer binds per draw with
+ *  the draw's instance and material offsets. */
 class ShadowPassParser : public BaseParser {
   std::shared_ptr<InputDataLayout> mVertexInputLayout;
   std::vector<DescriptorSetDescription> mDescriptorSetDescriptions;

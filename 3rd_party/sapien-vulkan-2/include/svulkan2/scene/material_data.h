@@ -25,7 +25,10 @@ struct GpuMaterial {
   int32_t alphaMode;
   /** the alpha threshold of MASK */
   float alphaCutoff;
-  int32_t padding2;
+  /** 1 when the base colour (factor and texture) tints the transmitted light, the glTF
+   *  KHR_materials_transmission behaviour; kept apart from `parameters.transmissionColor`,
+   *  which is the volume attenuation colour of OpenPBR. */
+  int32_t transmissionTintByBaseColor;
   glm::vec4 reserved[13];
 };
 static_assert(sizeof(GpuMaterial) == 512, "GpuMaterial must be 512 bytes");

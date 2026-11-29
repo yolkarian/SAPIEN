@@ -278,6 +278,8 @@ loadAssimpMaterials(aiScene const *scene, std::string const &filename, bool hono
       material->setTransmissionColor({attenuationColor.r, attenuationColor.g, attenuationColor.b});
     } else if (gltf && transmission > 0.f) {
       material->setTransmissionColor({diffuse.r, diffuse.g, diffuse.b});
+      // the tint must also follow the base colour texture, which only the renderers see
+      material->setTransmissionTintByBaseColor(true);
     }
 
     // KHR_materials_clearcoat is the coat (its IOR is fixed at 1.5)
