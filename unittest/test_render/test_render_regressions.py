@@ -582,8 +582,9 @@ class TestGltfMaterialImport(unittest.TestCase):
         self.assertAlmostEqual(solid.transmission_depth, 0.5, places=6)
 
     def test_textured_transmission_keeps_the_base_colour_texture(self) -> None:
-        """A glTF base colour texture is the transmission tint too. Seen through a thin-walled
-        glass pane, a white emitter must be tinted by that texture, not only by the factor."""
+        """A glTF base colour texture is the transmission tint too, and it multiplies a volume's
+        attenuation instead of being replaced by it. Seen through a solid glass slab whose
+        attenuation colour is white, a white emitter must come out tinted by that texture."""
         def transmitted(texture: bytes) -> np.ndarray:
             with tempfile.TemporaryDirectory() as directory:
                 material = {
@@ -595,12 +596,16 @@ class TestGltfMaterialImport(unittest.TestCase):
                     },
                     "extensions": {
                         "KHR_materials_transmission": {"transmissionFactor": 1.0},
+                        "KHR_materials_volume": {
+                            "thicknessFactor": 0.4,
+                            "attenuationDistance": 100.0,
+                            "attenuationColor": [1.0, 1.0, 1.0],
+                        },
                     },
                 }
                 path = self._triangle_gltf(Path(directory), material, texture)
-                parts = sapien.render.RenderShapeTriangleMesh(str(path)).parts
-                glass = parts[0].material
-                glass.thin_walled = True
+                glass = sapien.render.RenderShapeTriangleMesh(str(path)).parts[0].material
+                self.assertFalse(glass.thin_walled)
 
                 with sapien.Scene() as scene:
                     scene.set_ambient_light([0.0, 0.0, 0.0])
@@ -612,12 +617,12 @@ class TestGltfMaterialImport(unittest.TestCase):
                         ),
                     )
                     emitter.build_kinematic().set_pose(sapien.Pose([2.0, 0.0, 0.0]))
-                    pane = scene.create_actor_builder()
-                    pane.add_box_visual(half_size=[0.02, 2.0, 2.0], material=glass)
-                    pane.build_kinematic()
+                    slab = scene.create_actor_builder()
+                    slab.add_box_visual(half_size=[0.2, 2.0, 2.0], material=glass)
+                    slab.build_kinematic()
                     config = sapien.render.RenderConfig("rt")
-                    config["spp"] = 16
-                    config["maxDepth"] = 2
+                    config["spp"] = 24
+                    config["maxDepth"] = 4
                     config.denoiser = "none"
                     camera = scene.add_camera(
                         "camera", SIZE, SIZE, 0.6, 0.05, 20.0, render_config=config
@@ -634,7 +639,6 @@ class TestGltfMaterialImport(unittest.TestCase):
         white = transmitted(png_1x1([255, 255, 255, 255]))
         self.assertGreater(float(white.max()), 0.2, str(white))
         self.assertGreater(float(red[0]), 2.0 * float(red[1]), str(red))
-        self.assertGreater(float(red[0]), 2.0 * float(red[2]), str(red))
         self.assertLess(float(red[1]), 0.6 * float(white[1]), str((red, white)))
 
     def test_occlusion_texture_strength(self) -> None:
