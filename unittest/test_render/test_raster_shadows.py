@@ -775,8 +775,10 @@ class TestRasterShadows(unittest.TestCase):
                 group.gpu_init()
                 group.update_render()
                 camera_group.take_picture()
-                albedo = camera_group.get_picture_cuda("Albedo")
-                self.assertEqual(albedo.shape, [1, 32, 32, 4])
+                # an exported CUDA view outlives this scope unless it is released
+                view = camera_group.get_picture_cuda("Albedo")
+                self.assertEqual(view.shape, [1, 32, 32, 4])
+                del view
             finally:
                 group.close()
 
