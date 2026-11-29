@@ -278,7 +278,11 @@ loadAssimpMaterials(aiScene const *scene, std::string const &filename, bool hono
       material->setTransmissionColor({attenuationColor.r, attenuationColor.g, attenuationColor.b});
     } else if (gltf && transmission > 0.f) {
       material->setTransmissionColor({diffuse.r, diffuse.g, diffuse.b});
-      // the tint must also follow the base colour texture, which only the renderers see
+    }
+    // KHR_materials_transmission tints the transmitted light by base_color at the interface,
+    // separately from the volume's attenuation: it must also follow the base colour texture,
+    // which only the renderers see.
+    if (gltf && transmission > 0.f) {
       material->setTransmissionTintByBaseColor(true);
     }
 

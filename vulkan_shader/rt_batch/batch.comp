@@ -454,6 +454,9 @@ Surface traceScene(int envIndex, vec3 origin, vec3 direction, float tMin) {
       surface.geometricNormal = worldGeometricNormal;
       surface.normal = worldShadingNormal;
       float coverage = shadeTriangleMaterial(materialIndex, uv, surface);
+      // object transparency removes the same fraction of the surface from the camera and from a
+      // shadow ray, like rt's camera.rchit
+      coverage *= 1.0 - clamp(object.transparency, 0.0, 1.0);
       // The material's alpha mode turned alpha into a geometry coverage. OPAQUE is 1, MASK is 0 or
       // 1 at alphaCutoff; BLEND keeps a fraction, so draw it stochastically from the pixel,
       // sample and triangle so the frame is deterministic and the picture converges to it.
