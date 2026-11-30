@@ -451,6 +451,183 @@ class TestCastShadowAssignment(unittest.TestCase):
             group.close()
             scene.close()
 
+    def test_changing_it_after_gpu_init_raises_without_breaking_the_group(self) -> None:
+        """The group records shadow draws and TLAS masks at gpu_init(), so a real change is
+        setup-only: it must raise at the assignment, not leave the scene version changed and
+        make every later update_render() raise an unrelated scene-modification error."""
+        scene = sapien.Scene([sapien.physx.PhysxCpuSystem(), sapien.render.RenderSystem()])
+        scene.set_ambient_light([0.3, 0.3, 0.3])
+        builder = scene.create_actor_builder()
+        builder.add_box_visual(half_size=[0.4] * 3)
+        body = builder.build_kinematic().find_component_by_type(
+            sapien.render.RenderBodyComponent
+        )
+        camera = scene.add_camera("camera", SIZE, SIZE, 1.0, 0.1, 20.0,
+                                  render_config=sapien.render.RenderConfig("rt_batch"))
+        camera.entity.pose = sapien.Pose([-3.0, 0.0, 0.0])
+        group = sapien.render.RenderSystemGroup([scene.render_system])
+        camera_group = group.create_camera_group([camera], ["Color"])
+        try:
+            group.gpu_init()
+            with self.assertRaisesRegex(RuntimeError, r"cast_shadow.*gpu_init"):
+                body.cast_shadow = False
+            self.assertTrue(body.cast_shadow)
+            group.update_render()
+            camera_group.take_picture()
+        finally:
+            group.close()
+            scene.close()
+
+    def _raster_shadow_centre(self, cast_shadow: bool) -> float:
+        """Mean lighting of the floor under a 45-degree box shadow, or of the lit floor when
+        the body casts no shadow."""
+        scene = sapien.Scene([sapien.physx.PhysxCpuSystem(), sapien.render.RenderSystem()])
+        scene.set_ambient_light([0.0, 0.0, 0.0])
+        scene.add_ground(
+            0.0,
+            render_material=sapien.render.RenderMaterial(
+                base_color=[1.0, 1.0, 1.0, 1.0], specular_weight=0.0, roughness=1.0
+            ),
+        )
+        light = scene.add_directional_light([0.7071068, 0.0, -0.7071068], [2.0, 2.0, 2.0],
+                                            shadow=True)
+        light.shadow_half_size = 2.0
+        builder = scene.create_actor_builder()
+        builder.add_box_visual(
+            half_size=[0.4, 0.4, 0.05],
+            material=sapien.render.RenderMaterial(
+                base_color=[1.0, 0.0, 0.0, 1.0], specular_weight=0.0, roughness=1.0
+            ),
+        )
+        occluder = builder.build_kinematic()
+        occluder.set_pose(sapien.Pose([-0.5, 0.0, 0.5]))
+        body = occluder.find_component_by_type(sapien.render.RenderBodyComponent)
+        body.cast_shadow = cast_shadow
+        camera = scene.add_camera("camera", SIZE, SIZE, 0.3, 0.1, 20.0,
+                                  render_config=sapien.render.RenderConfig("default"))
+        camera.entity.pose = sapien.Pose([0.0, 0.0, 2.0], [0.7071068, 0.0, 0.7071068, 0.0])
+        group = sapien.render.RenderSystemGroup([scene.render_system])
+        camera_group = group.create_camera_group([camera], ["Lighting"])
+        try:
+            group.gpu_init()
+            group.update_render()
+            camera_group.take_picture()
+            picture = torch.from_dlpack(
+                camera_group.get_picture_cuda("Lighting")
+            ).cpu().numpy()
+        finally:
+            group.close()
+            scene.close()
+        centre = picture[0, SIZE // 2 - 3:SIZE // 2 + 3, SIZE // 2 - 3:SIZE // 2 + 3, :3]
+        return float(centre.mean())
+
+    def test_setting_it_before_gpu_init_applies_to_raster_shadows(self) -> None:
+        shadowed = self._raster_shadow_centre(True)
+        unshadowed = self._raster_shadow_centre(False)
+        self.assertGreater(unshadowed, 0.3)
+        self.assertLess(shadowed, 0.05 * unshadowed, str((shadowed, unshadowed)))
+
+
+class TestSealedBodyDrawState(unittest.TestCase):
+    """Per-body visibility and shading_mode are baked into recorded passes and object tables at
+    gpu_init(), so real changes after sealing must raise without poisoning the group, while
+    standalone RT cameras still pick up mid-range (0, 1) visibility edits immediately."""
+
+    def test_sealed_visibility_and_shading_mode_raise_without_breaking_group(self) -> None:
+        if torch is None or not torch.cuda.is_available():
+            self.skipTest("grouped rendering requires a CUDA device and CUDA-enabled Torch")
+        scene = sapien.Scene([sapien.physx.PhysxCpuSystem(), sapien.render.RenderSystem()])
+        scene.set_ambient_light([0.3, 0.3, 0.3])
+        builder = scene.create_actor_builder()
+        builder.add_box_visual(half_size=[0.4] * 3)
+        body = builder.build_kinematic().find_component_by_type(
+            sapien.render.RenderBodyComponent
+        )
+        body.visibility = 0.5
+        camera = scene.add_camera("camera", SIZE, SIZE, 1.0, 0.1, 20.0,
+                                  render_config=sapien.render.RenderConfig("rt_batch"))
+        camera.entity.pose = sapien.Pose([-3.0, 0.0, 0.0])
+        group = sapien.render.RenderSystemGroup([scene.render_system])
+        camera_group = group.create_camera_group([camera], ["Color"])
+        try:
+            group.gpu_init()
+            # No-op assignments keep the group usable
+            body.visibility = 0.5
+            body.shading_mode = 0
+            # Crossing 0/1 boundaries or staying strictly inside (0, 1) both raise without
+            # mutating the value or bumping the scene version
+            for target in (0.0, 1.0, 0.2):
+                with self.subTest(visibility=target):
+                    with self.assertRaisesRegex(RuntimeError, r"visibility.*gpu_init"):
+                        body.visibility = target
+                    self.assertAlmostEqual(body.visibility, 0.5, places=6)
+            with self.assertRaisesRegex(RuntimeError, r"shading_mode.*gpu_init"):
+                body.shading_mode = 1
+            self.assertEqual(body.shading_mode, 0)
+            # Group remains intact and renders cleanly
+            group.update_render()
+            camera_group.take_picture()
+        finally:
+            group.close()
+        # Closing the group releases the draw-state seal
+        body.visibility = 0.2
+        body.shading_mode = 1
+        self.assertAlmostEqual(body.visibility, 0.2, places=6)
+        self.assertEqual(body.shading_mode, 1)
+        scene.close()
+
+    def test_standalone_rt_applies_midrange_visibility_edit_without_pose_change(self) -> None:
+        """Editing visibility strictly inside (0, 1) on a static standalone RT scene must bump
+        the render version so Objects[].transparency refreshes and accumulation restarts."""
+        with sapien.Scene() as scene:
+            scene.set_ambient_light([0.0, 0.0, 0.0])
+            wall = scene.create_actor_builder()
+            wall.add_box_visual(
+                half_size=[0.05, 2.0, 2.0],
+                material=sapien.render.RenderMaterial(
+                    base_color=[0.0, 0.0, 0.0, 1.0],
+                    emission=[1.0, 1.0, 1.0, 1.0],
+                    specular_weight=0.0,
+                ),
+            )
+            wall.build_kinematic().set_pose(sapien.Pose([2.0, 0.0, 0.0]))
+
+            pane = scene.create_actor_builder()
+            pane.add_box_visual(
+                half_size=[0.05, 1.0, 1.0],
+                material=sapien.render.RenderMaterial(
+                    base_color=[0.0, 0.0, 0.0, 1.0], specular_weight=0.0, roughness=1.0
+                ),
+            )
+            actor = pane.build_kinematic()
+            actor.set_pose(sapien.Pose([0.0, 0.0, 0.0]))
+            body = actor.find_component_by_type(sapien.render.RenderBodyComponent)
+            body.visibility = 0.8
+
+            cfg = sapien.render.RenderConfig("rt")
+            cfg["spp"] = 32
+            cfg["maxDepth"] = 4
+            cfg["lightSampling"] = "bsdf"
+            cfg["russianRoulette"] = False
+            cfg.denoiser = "none"
+            camera = scene.add_camera("camera", 48, 48, 1.0, 0.1, 20.0, render_config=cfg)
+            camera.entity.pose = sapien.Pose([-3.0, 0.0, 0.0])
+            centre = np.s_[16:32, 16:32, :3]
+
+            scene.update_render()
+            for _ in range(2):
+                camera.take_picture()
+            dim = float(camera.get_picture("HdrColor")[centre].mean())
+
+            # Mid-range edit inside (0, 1) with no scene.update_render() or pose change
+            body.visibility = 0.2
+            camera.take_picture()
+            bright = float(camera.get_picture("HdrColor")[centre].mean())
+
+        # Single-sided box ignores its back face, so coverage is 0.8 -> passes 0.2, then 0.2 -> 0.8
+        self.assertAlmostEqual(dim, 0.2, delta=0.05, msg=str(dim))
+        self.assertAlmostEqual(bright, 0.8, delta=0.05, msg=str((dim, bright)))
+
 
 if __name__ == "__main__":
     unittest.main()

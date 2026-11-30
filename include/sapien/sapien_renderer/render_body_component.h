@@ -39,6 +39,13 @@ public:
   void internalSealStaticPose();
   void internalReleaseStaticPoseSeal();
 
+  // Draw-state seal: a RenderSystemGroup bakes per-body visibility, shading_mode, and
+  // cast_shadow into its recorded draws, object tables, and acceleration structures at
+  // gpu_init(); changing them afterwards would either be stale or invalidate the group's
+  // recorded commands, so the setters raise instead.
+  void internalSealGroupState();
+  void internalReleaseGroupStateSeal();
+
   svulkan2::scene::Node *internalGetNode() const { return mNode; }
 
   void setVisibility(float v);
@@ -80,6 +87,7 @@ private:
   bool mRenderIdDisabled{false};
   uint32_t mGpuPoseSourceRefCount{0};
   uint32_t mStaticPoseSealCount{0};
+  uint32_t mGroupSealCount{0};
   Pose mSealedStaticPose;
 };
 

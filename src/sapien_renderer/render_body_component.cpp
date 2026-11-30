@@ -84,6 +84,14 @@ void SapienRenderBodyComponent::onRemoveFromScene(Scene &scene) {
 }
 
 void SapienRenderBodyComponent::setVisibility(float v) {
+  if (mVisibility == v) {
+    return;
+  }
+  if (mGroupSealCount > 0) {
+    throw std::runtime_error(
+        "failed to set visibility: a render system group baked this body's draw state at "
+        "gpu_init(); set it before RenderSystemGroup.gpu_init() or destroy the group");
+  }
   mVisibility = v;
   if (mNode) {
     for (auto c : mNode->getChildren()) {
@@ -96,6 +104,14 @@ void SapienRenderBodyComponent::setVisibility(float v) {
 float SapienRenderBodyComponent::getVisibility() const { return mVisibility; }
 
 void SapienRenderBodyComponent::setShadingMode(int mode) {
+  if (mShadingMode == mode) {
+    return;
+  }
+  if (mGroupSealCount > 0) {
+    throw std::runtime_error(
+        "failed to set shading_mode: a render system group baked this body's draw state at "
+        "gpu_init(); set it before RenderSystemGroup.gpu_init() or destroy the group");
+  }
   mShadingMode = mode;
   if (mNode) {
     for (auto c : mNode->getChildren()) {
@@ -113,6 +129,11 @@ void SapienRenderBodyComponent::setCastShadow(bool castShadow) {
   // cannot undo it
   if (mCastShadow == castShadow) {
     return;
+  }
+  if (mGroupSealCount > 0) {
+    throw std::runtime_error(
+        "failed to set cast_shadow: a render system group baked this body's shadow state at "
+        "gpu_init(); set it before RenderSystemGroup.gpu_init() or destroy the group");
   }
   mCastShadow = castShadow;
   if (mNode) {
@@ -232,6 +253,15 @@ void SapienRenderBodyComponent::internalReleaseStaticPoseSeal() {
   if (auto scene = getScene()) {
     scene->internalMarkPoseChanged(); // the next step must update this component again
   }
+}
+
+void SapienRenderBodyComponent::internalSealGroupState() { ++mGroupSealCount; }
+
+void SapienRenderBodyComponent::internalReleaseGroupStateSeal() {
+  if (mGroupSealCount == 0) {
+    throw std::runtime_error("body group state seal count is already zero");
+  }
+  --mGroupSealCount;
 }
 
 SapienRenderBodyComponent::~SapienRenderBodyComponent() {

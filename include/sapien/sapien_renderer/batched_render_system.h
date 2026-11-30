@@ -181,9 +181,10 @@ public:
 
   /** One-time initialization and seal: resolves output render scenes, parses camera
    *  and light pose modes, prepares camera resources, takes the CPU snapshots, seeds
-   *  cuda-camera pose rows, seals pose ownership, and freezes topology. Configure
-   *  pose sources, pose modes, and camera groups before calling; steady state
-   *  afterwards is update() + capture only. */
+   *  cuda-camera pose rows, seals pose ownership and per-body draw state, and freezes
+   *  topology. Configure pose sources, pose modes, camera groups, and per-body draw state
+   *  (visibility, shading_mode, cast_shadow) before calling; steady state afterwards is
+   *  update() + capture only. */
   void gpuInit();
   bool isGpuInitialized() const { return mGpuInitialized; }
 
@@ -246,6 +247,10 @@ private:
   // Pose bindings and static snapshots sealed at gpuInit(); released on destruction.
   std::vector<std::shared_ptr<RenderShape>> mSealedShapes;
   std::vector<std::shared_ptr<SapienRenderBodyComponent>> mSealedStaticBodies;
+  // Draw-state seals: per-body visibility, shading_mode, and cast_shadow are baked into
+  // recorded passes, object tables, and acceleration structures at gpuInit(); setters raise
+  // while sealed.
+  std::vector<std::shared_ptr<SapienRenderBodyComponent>> mSealedGroupStateBodies;
   std::vector<std::shared_ptr<PointCloudComponent>> mSealedPointClouds;
   std::vector<std::shared_ptr<SapienRenderLightComponent>> mSealedLights;
   // scene light state versions covered by the last CPU upload, parallel to
