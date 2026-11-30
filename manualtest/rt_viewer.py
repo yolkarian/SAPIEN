@@ -13,7 +13,7 @@ def main():
     renderer = sapien.SapienRenderer()
     engine.set_renderer(renderer)
 
-    render_config = sapien.render.RenderConfig("../vulkan_shader/rt")
+    render_config = sapien.render.RenderConfig("rt")
     render_config["spp"] = 32
     render_config["maxDepth"] = 8
     render_config.denoiser = "oidn"

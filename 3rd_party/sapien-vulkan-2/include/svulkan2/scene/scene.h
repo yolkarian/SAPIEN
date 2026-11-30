@@ -140,9 +140,9 @@ public:
   void uploadShadowToDevice(core::Buffer &shadowBuffer, RasterShadowMaps &shadowMaps,
                             StructDataLayout const &shadowLayout);
 
-  /** Shadow state epoch incremented whenever geometry, transforms, or light shadow matrices
-   *  change. Cameras sharing a Scene skip redundant shadow passes when renderedShadowEpoch
-   *  already matches getShadowEpoch(). */
+  /** Shadow state epoch incremented whenever geometry, transforms, light shadow matrices, or
+   *  material coverage change. Cameras sharing a Scene skip redundant shadow passes when
+   *  renderedShadowEpoch already matches getShadowEpoch(). */
   uint64_t getShadowEpoch() const { return mShadowEpoch; }
   void markShadowsDirty();
   uint64_t getRasterShadowRenderCount() const { return mRasterShadowRenderCount; }

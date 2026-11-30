@@ -16,7 +16,8 @@ wheel is built. In the source tree they live at the repository root:
 
 - `vulkan_shader/default`: default rasterization shader pack;
 - `vulkan_shader/rt`: ray-tracing shader pack;
-- additional packs such as `minimal`, `point`, `vertex_color`, and
+- `vulkan_shader/rt_batch`: batched ray-tracing compute shader pack for `RenderCameraGroup`;
+- additional packs such as `minimal`, `point`, `vertex_color`, `vr_default`, and
   `shadow_catcher`.
 
 To locate the installed shader directory:
@@ -98,7 +99,7 @@ Each parameter takes:
 | `default` | Required. The value the parameter takes when a config does not assign it. This is the pack's only default: the renderer applies it. |
 | `minimum`, `maximum` | Optional inclusive bounds of an int or float, checked at assignment. |
 | `values` | Required for an enum: the allowed strings. |
-| `define` | Variants only. A bool variant defines its name when true; an int or float variant defines `NAME value`; an enum variant maps each value to a definition (`""` defines nothing). |
+| `define` | Variants only. Required for `bool`, `int`, and `float` variants (a bool defines `NAME` when true; int/float define `NAME value`); for `enum`, maps each value to a definition (`""` defines nothing). |
 | `description` | Optional one-sentence text, reported through `RenderConfig.parameters`. |
 
 `presets` maps a preset name to parameter assignments:
@@ -246,7 +247,7 @@ passes. The default pack currently contains files such as:
 
 - `gbuffer.vert` and `gbuffer.frag` for opaque geometry;
 - `gbuffer1.vert` and `gbuffer1.frag` for transparent geometry;
-- `shadow.vert` for shadow maps;
+- `shadow.vert` and `shadow.frag` for shadow maps (including alpha-masked and coverage discard);
 - `deferred.vert` and `deferred.frag` for deferred lighting;
 - `composite.vert` and `composite0.frag` for tone mapping and the display
   targets;
@@ -359,8 +360,11 @@ pack nor one of its post-processing passes declares raises `RuntimeError`
 naming the key and the pack, instead of being silently dropped.
 
 The ray-generation shader declares storage images such as `outHdrColor`,
-`outAlbedo`, `outNormal`, `outSegmentation`, `outRadiance`, and
-`outPosition`. Read them from Python by target name after `take_picture`.
+`outAlbedo`, `outNormal`, `outSegmentation`, `outRadiance`, `outPosition`,
+`outDepth`, `outMotionVector`, `outEmission`, `outDiffuseDirect`,
+`outSpecularDirect`, `outDiffuseIndirect`, and `outSpecularIndirect` (with
+previous-frame transforms in `PrevTlasInstances` at scene binding 20). Read
+them from Python by target name after `take_picture`.
 
 The scene set (`rt/scene_set.glsl`) holds one record per material of the scene in
 `materials.m[]`: the `Material` of the rasterization packs
@@ -534,9 +538,10 @@ config["shadows"] = True    # the `shadows` bool variant defines SHADOWS
 config["maxShadowLights"] = 2
 ```
 
-The `shadows` bool variant casts a hard shadow ray for each of the first
-`maxShadowLights` (default 4) lights facing the surface point; later lights are
-unshadowed. The `spp` uniform supersamples the primary ray with a fixed,
+The `shadows` bool variant casts a shadow ray for each of the first
+`maxShadowLights` (default 4) lights facing the surface point, respecting
+`alpha_mode`, base-colour alpha, and `object.transparency` (`visibility`);
+later lights are unshadowed. The `spp` uniform supersamples the primary ray with a fixed,
 deterministic Halton pattern; there is no accumulation and no denoiser, and there is
 no `SPP` preprocessor definition. The BSDF lives in `vulkan_shader/common/openpbr.glsl`,
 shared with the `rt` pack, so a custom batched pack and the `rt` pack shade a surface under
@@ -556,8 +561,10 @@ camera = scene.add_camera(
 camera.get_picture("Color").dtype  # uint8
 ```
 
-Ray-tracing packs write their targets as storage images, so `picture_formats`
-is rasterization-only and raises on an RT config.
+Standalone ray-tracing packs (`rt`, `shadow_catcher`) write fixed-format storage
+images, so `picture_formats` raises on them; rasterization packs and `rt_batch`
+(via `<NAME>_FORMAT_<FORMAT>` defines, e.g. `{"Color": "r32g32b32a32Sfloat"}`)
+both support `picture_formats`.
 
 ## Tips for custom packs
 

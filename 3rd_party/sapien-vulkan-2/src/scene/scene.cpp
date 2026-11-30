@@ -1135,17 +1135,20 @@ void Scene::recordPrevRowCopyLocked(void const *rows, vk::DeviceSize bytes) {
   }
   bytes = std::min(bytes, mLastTLASInstanceBuffer->getSize());
   auto device = mContext->getDevice();
-  if (!mPrevTLASRowStagingBuffer) {
-    mPrevTLASRowStagingBuffer =
-        core::Buffer::Create(*mContext, mLastTLASInstanceBuffer->getSize(),
-                             vk::BufferUsageFlagBits::eTransferSrc,
-                             VMA_MEMORY_USAGE_CPU_ONLY);
+  if (!mPrevTLASRowFence) {
     mPrevTLASRowFence = device.createFenceUnique({vk::FenceCreateFlagBits::eSignaled});
   }
   // the previous copy is a few buffer copies that finished long ago; only its staging buffer is
   // reused
   if (device.waitForFences(mPrevTLASRowFence.get(), VK_TRUE, UINT64_MAX) != vk::Result::eSuccess) {
     throw std::runtime_error("failed to wait for the previous TLAS row copy");
+  }
+  // a topology change replaces mLastTLASInstanceBuffer with more rows; the staging buffer must
+  // grow with it, and only after the fence above proves the previous submission released it
+  if (!mPrevTLASRowStagingBuffer || mPrevTLASRowStagingBuffer->getSize() < bytes) {
+    mPrevTLASRowStagingBuffer =
+        core::Buffer::Create(*mContext, bytes, vk::BufferUsageFlagBits::eTransferSrc,
+                             VMA_MEMORY_USAGE_CPU_ONLY);
   }
   mPrevTLASRowStagingBuffer->upload(rows, bytes);
   vk::MemoryBarrier toTransfer(vk::AccessFlagBits::eHostWrite, vk::AccessFlagBits::eTransferRead);

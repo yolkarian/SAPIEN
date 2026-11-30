@@ -1726,6 +1726,29 @@ bool Renderer::refreshMaterialsAndTextures() {
     rebound = true;
   }
 
+  // A shadow map stores the silhouette of each caster, and the shadow pass reads only this
+  // coverage from materials[]: editing any of it changes the stored shadows without a scene
+  // update, so the shared maps must be marked dirty and the grouped frame re-recorded. The
+  // first fill is also dirty: the maps may have been rendered from materials this renderer
+  // never saw.
+  std::vector<ShadowCoverage> shadowCoverage;
+  shadowCoverage.reserve(mMaterials.size());
+  for (auto const &material : mMaterials) {
+    constexpr auto baseColorSlot = resource::SVMetallicMaterial::eBaseColor;
+    glm::vec4 transform = material->getTextureTransform(baseColorSlot);
+    shadowCoverage.push_back(
+        {.baseColorAlpha = material->getBuffer().baseColor.a,
+         .baseColorTransform = {transform.x, transform.y, transform.z, transform.w},
+         .baseColorTexture = material->getTexture(baseColorSlot),
+         .alphaMode = material->getAlphaMode(),
+         .alphaCutoff = material->getAlphaCutoff()});
+  }
+  if (shadowCoverage != mShadowCoverage) {
+    mShadowCoverage = std::move(shadowCoverage);
+    mScene->markShadowsDirty();
+    rebound = true;
+  }
+
   mLastMaterialVersion = version;
   return rebound;
 }

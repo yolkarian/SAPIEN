@@ -758,6 +758,87 @@ class TestRasterShadows(unittest.TestCase):
                                    f"{pack}: MASK holes must not shadow "
                                    f"(clear={clear}, masked={masked})")
 
+    def test_material_coverage_edits_invalidate_shared_shadow_maps(self) -> None:
+        """A shadow map stores each caster's silhouette, which the shadow pass reads from the
+        base colour alpha, its texture, and the alpha mode and cutoff. Editing them must
+        redraw the scene's shared maps even without a scene.update_render()."""
+        for pack in ("default", "minimal", "vr_default"):
+            with self.subTest(pack=pack):
+                with sapien.Scene() as scene:
+                    scene.set_ambient_light([0.0, 0.0, 0.0])
+                    scene.add_directional_light([0.0, 0.0, -1.0], [3.0, 3.0, 3.0], shadow=True)
+                    floor = scene.create_actor_builder()
+                    floor.add_box_visual(
+                        half_size=[3.0, 3.0, 0.05],
+                        material=sapien.render.RenderMaterial(
+                            base_color=[1, 1, 1, 1], specular_weight=0.0, roughness=1.0
+                        ),
+                    )
+                    floor.build_kinematic().set_pose(sapien.Pose([0.0, 0.0, -0.05]))
+                    material = sapien.render.RenderMaterial(
+                        base_color=[1.0, 1.0, 1.0, 1.0], specular_weight=0.0, roughness=1.0
+                    )
+                    occluder = scene.create_actor_builder()
+                    occluder.add_box_visual(half_size=[0.5, 0.5, 0.02], material=material)
+                    occluder.build_kinematic().set_pose(sapien.Pose([0.0, 0.0, 0.5]))
+                    config = None if pack == "default" else make_default_config(pack)
+                    camera = scene.add_camera(
+                        "camera", 96, 96, 1.2, 0.05, 20.0, render_config=config
+                    )
+                    camera.entity.pose = sapien.Pose(
+                        [-1.5, 0.0, 0.25], [0.9961947, 0.0, 0.0871557, 0.0]
+                    )
+                    picture = "Color" if pack == "minimal" else "Lighting"
+
+                    def shadow_patch() -> float:
+                        return self._shadow_patch(camera.get_picture(picture)[..., :3])
+
+                    scene.update_render()
+                    camera.take_picture()
+                    self.assertLess(shadow_patch(), 0.05)
+
+                    # MASK with an alpha below the cutoff cuts the caster out entirely
+                    material.alpha_mode = "mask"
+                    material.alpha_cutoff = 0.9
+                    material.base_color = [1.0, 1.0, 1.0, 0.5]
+                    camera.take_picture()
+                    self.assertGreater(shadow_patch(), 0.3)
+
+                    # OPAQUE ignores base_color.a: an alpha-0 caster still blocks the light
+                    material.alpha_mode = "opaque"
+                    material.base_color = [1.0, 1.0, 1.0, 0.0]
+                    camera.take_picture()
+                    self.assertLess(shadow_patch(), 0.05)
+
+                    # a base colour texture whose alpha is 0 under MASK opens the caster again
+                    pixels = np.zeros((2, 2, 4), np.uint8)
+                    pixels[..., :3] = 255
+                    material.alpha_mode = "mask"
+                    material.base_color = [1.0, 1.0, 1.0, 1.0]
+                    material.base_color_texture = sapien.render.RenderTexture2D(
+                        pixels, "R8G8B8A8Unorm"
+                    )
+                    camera.take_picture()
+                    self.assertGreater(shadow_patch(), 0.3)
+
+                    # clearing the texture restores the caster's shadow
+                    material.base_color_texture = None
+                    camera.take_picture()
+                    self.assertLess(shadow_patch(), 0.05)
+
+                    # a different texture at the same textures[] slot must invalidate too
+                    opaque_pixels = np.full((2, 2, 4), 255, np.uint8)
+                    material.base_color_texture = sapien.render.RenderTexture2D(
+                        opaque_pixels, "R8G8B8A8Unorm"
+                    )
+                    camera.take_picture()
+                    self.assertLess(shadow_patch(), 0.05)
+                    material.base_color_texture = sapien.render.RenderTexture2D(
+                        pixels, "R8G8B8A8Unorm"
+                    )
+                    camera.take_picture()
+                    self.assertGreater(shadow_patch(), 0.3)
+
     def test_trimmed_group_ignores_shadow_light_capacity(self) -> None:
         """An Albedo-only group does not draw the shadow pass, even if the scene has more
         shadow-casting directional lights than the full pack supports."""

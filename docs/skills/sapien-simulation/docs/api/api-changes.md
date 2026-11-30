@@ -49,12 +49,11 @@ Materials follow the first batch of OpenPBR Surface 1.1:
   `specular_weight=1`: their reflectance is the base colour scaled by `specular_weight`
   (clamped to 1), so `metallic=1, specular=0` migrated by the dielectric rule renders black.
   `transmission_roughness` is removed.
-- New `RenderMaterial` members: `alpha_mode` (`"opaque"`, `"mask"`, `"blend"`; glTF's alphaMode, `"blend"` for a newly constructed material, `"opaque"` for imported OPAQUE materials) and `alpha_cutoff` (glTF alphaCutoff) decide whether `base_color.a` and the base colour texture's alpha become geometry coverage: OPAQUE ignores both, MASK cuts out below the cutoff, and BLEND keeps the alpha as stochastic coverage in `rt` and `rt_batch`; raster packs use the same mode to route opaque/mask geometry into the correct pass and discard mask holes in shadow maps. `two_sided` (glTF doubleSided, also set by the loader) makes the ray tracers show a mesh's back faces and let them cast shadows from either side. A one-sided mesh is invisible from its back face for both path and shadow rays. `base_weight`, `specular_weight`, `specular_color`,
-  `specular_roughness_anisotropy`, `transmission_color`, `transmission_depth` (scene units),
-  `coat_weight`, `coat_color`, `coat_roughness`, `coat_ior`, `fuzz_weight`, `fuzz_color`,
-  `fuzz_roughness`, `thin_walled`, `occlusion_texture`, `occlusion_strength` (default 1: the
-  texture darkens ambient and image-based light by `mix(1, texel, strength)`). `metallic`,
-  `roughness`, `ior`, `transmission`, `base_color` and `emission` keep their meaning.
+- New `RenderMaterial` members: `alpha_mode` (`"opaque"`, `"mask"`, `"blend"`; glTF's alphaMode, `"blend"` for a newly constructed material, `"opaque"` for imported OPAQUE materials) and `alpha_cutoff` (default `0.5`) decide whether `base_color.a` and the base colour texture's alpha become geometry coverage: OPAQUE ignores both, MASK cuts out below the cutoff, and BLEND keeps the alpha as stochastic coverage in `rt` and `rt_batch`; raster packs route opaque/mask geometry into the matching pass and discard MASK holes and BLEND fragments with `coverage < 0.5` in `shadow.frag` (editing material coverage/texture/alpha mode invalidates shared shadow maps automatically). `two_sided` (default `False`, glTF `doubleSided`) shows back faces in ray tracers (two-sided shadows) and disables backface culling in raster G-buffer draws. OpenPBR fields (defaults): `base_weight` (`1.0`), `specular_weight` (`1.0`), `specular_color` (`[1,1,1]`),
+  `specular_roughness_anisotropy` (`0.0`), `transmission_color` (`[1,1,1]`), `transmission_depth` (`0.0` m),
+  `coat_weight` (`0.0`), `coat_color` (`[1,1,1]`), `coat_roughness` (`0.0`), `coat_ior` (`1.6`), `fuzz_weight` (`0.0`), `fuzz_color` (`[1,1,1]`),
+  `fuzz_roughness` (`0.5`), `thin_walled` (`False`), `occlusion_texture`, `occlusion_strength` (`1.0`: `mix(1, texel, strength)`). `metallic` (`0.0`),
+  `roughness` (`0.45`), `ior` (`1.5`), `transmission` (`0.0`), `base_color` and `emission` keep their meaning.
 - **Behavior change (glTF import):** `KHR_materials_specular` maps to `specular_weight` and
   `specular_color`, except on fully metallic materials (the extension leaves the metal BRDF
   alone); a colour above 1 moves its excess into `specular_weight`. `KHR_materials_ior` 0 (the
@@ -165,9 +164,9 @@ Shader packs declare their parameters in `pack.json`:
   returns the effective value (assignment, else the default); `name in cfg` is true
   only for explicit assignments; `del cfg[name]` reverts to the default. New
   read-only `cfg.parameters` (file order) and `cfg.presets`.
-- Defaults moved into `pack.json`: the hard-coded `rt` defaults (spp 32, maxDepth 8,
-  aperture 0, focusPlane 1, russianRoulette off, exposure 1, toneMapper 2) and the
-  batched renderer's `exposure` are now manifest defaults. A pack that declares
+- Defaults moved into `pack.json`: the `rt` defaults (`spp` 32, `maxDepth` 8, `aperture` 0,
+  `focusPlane` 1, `russianRoulette` true, `clampIndirect` 0, `lightSampling` `"mis"`, `exposure` 1,
+  `toneMapper` 2) and the batched renderer's `exposure` live in the manifest. A pack that declares
   different defaults renders them.
 - `camera.set_property` accepts uniform parameters only and also accepts `bool`; a
   variant parameter raises (set it on the `RenderConfig` before creating the camera).
@@ -217,8 +216,10 @@ Batched ray tracing:
   positive, `0` on a miss), `Normal` (camera space), `Position` (camera-space xyz + normalized depth),
   `Segmentation` (`uvec4`, same semantics as rasterization).
 - Shading tier is the `shading` variant parameter: `"visibility"`, `"lambert"` (default) or
-  `"pbr"`; the `shadows` bool variant adds hard shadow rays and the `spp` uniform adds
-  deterministic supersampling. There is no `SPP` preprocessor definition.
+  `"pbr"`; the `shadows` bool variant enables deterministic stochastic alpha-correct shadows
+  (`OPAQUE`/`MASK`/`BLEND` and `RenderBodyComponent.visibility` / `object.transparency` scale
+  coverage identically in camera and shadow rays) and the `spp` uniform adds deterministic
+  supersampling. There is no `SPP` preprocessor definition.
 - Uniform parameters of a batch pack come only from the `RenderConfig` and apply to the whole
   group: `exposure` (default 1.0), `toneMapper` (default 0) and `spp` (default 1, 1..32). Variants
   (`shading`, `shadows`, `maxShadowLights`) select shader source and are fixed when the group
@@ -238,7 +239,7 @@ Render configuration (breaking):
   | `RenderCameraComponent(w, h, shader_dir)`, `RenderWindow(w, h, shader_dir)`, `Viewer(shader_dir=...)` | same constructors with `render_config=cfg` |
   | `RenderWindow.set_shader_dir` | `RenderWindow.set_render_config(cfg)` |
   | `set_ray_tracing_samples_per_pixel` / `..._path_depth` / `..._denoiser` / `..._dof_aperture` / `..._dof_plane` and getters | `cfg["spp"]`, `cfg["maxDepth"]`, `cfg.denoiser`, `cfg["aperture"]`, `cfg["focusPlane"]` |
-  | `set_picture_format` | `cfg.picture_formats = {name: format}` |
+  | `set_picture_format` | `cfg.picture_formats = {name: format}` (raster & `rt_batch`; standalone `rt`/`shadow_catcher` raise) |
   | `set_msaa` / `get_msaa` | `cfg.msaa` |
 
   Consumers copy the config they are given, so one process can render rasterization and ray
@@ -264,7 +265,8 @@ Rendering:
   is still reproducible across runs. Custom RT packs can read the counter as push constant
   `int frameSeed`.
 - **Behavior change:** `camera.set_property(name, value)` on a ray-traced camera restarts
-  accumulation when the value changes (except `exposure` and `toneMapper`).
+  accumulation when a path-tracing uniform changes; post-processing pass parameters (`bloom*`,
+  `color_grade`, `tonemap`, `lens*`) preserve accumulated samples.
 - **Behavior change:** `sapien.render.clear_cache(shaders=True)` now really reloads edited shader
   files and includes, for raster and ray-tracing packs; shader compile errors raise `RuntimeError`
   with `file:line` of each error.

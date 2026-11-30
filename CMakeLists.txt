@@ -229,7 +229,4 @@ if (${SAPIEN_BUILD_TEST})
         # -fsanitize=address
     )
     target_include_directories(sapien_test PRIVATE "test")
-
-    add_executable(manual_test EXCLUDE_FROM_ALL "manualtest/main.cpp")
-    target_link_libraries(manual_test sapien physx5)
 endif()
