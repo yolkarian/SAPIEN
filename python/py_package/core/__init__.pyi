@@ -25,7 +25,10 @@ from sapien import physx as physx
 from sapien import profile as profile
 from sapien import pysapien as pysapien
 from sapien import render as render
+from sapien import can_shutdown as can_shutdown
+from sapien import get_live_resources as get_live_resources
 from sapien import set_log_level as set_log_level
+from sapien import shutdown as shutdown
 from sapien import utils as utils
 from sapien import version as version
 from sapien import wrapper as wrapper
@@ -57,7 +60,10 @@ __all__ = [
     "profile",
     "pysapien",
     "render",
+    "can_shutdown",
+    "get_live_resources",
     "set_log_level",
+    "shutdown",
     "simsense",
     "utils",
     "version",

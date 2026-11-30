@@ -210,7 +210,7 @@ class ControlWindow(Plugin):
         far = self.window.far
 
         copy_to_clipboard(
-            f'camera = add_camera(name="", width={width}, height={height}, fovy={fovy:.3g}, near={near:.3g}, far={far:.3g})\n'
+            f'camera = scene.add_camera(name="", width={width}, height={height}, fovy={fovy:.3g}, near={near:.3g}, far={far:.3g})\n'
             f"camera.set_local_pose({sapien.Pose(p, q).__repr__()})"
         )
 
@@ -219,7 +219,11 @@ class ControlWindow(Plugin):
             self.ui_window = None
             return
 
-        if self.focused_camera and self.focused_camera and self.ui_camera_image:
+        if (
+            self.focused_camera
+            and self.ui_camera_image
+            and not self.focused_camera.render_config.is_batch_ray_tracing
+        ):
             self.focused_camera.take_picture()
             self.ui_camera_image.Size(0, 0)
             self.ui_camera_image.Picture(
@@ -471,6 +475,8 @@ class ControlWindow(Plugin):
 
     def _handle_click(self):
         if self.window.mouse_click(0):
+            if "Segmentation" not in self.window.display_picture_names:
+                return
             mx, my = self.window.mouse_position
             ww, wh = self.window.size
             if mx < 0 or my < 0 or mx >= ww or my >= wh:
@@ -620,7 +626,6 @@ class ControlWindow(Plugin):
         self.fps = "FPS: 0"
 
         self._camera_index = 0
-        self._denoiser = False
 
         # display objects
         self.camera_linesets = []

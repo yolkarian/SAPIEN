@@ -208,6 +208,38 @@ class RtFirstFrameMotion(unittest.TestCase):
             # prevViewMatrix: both must be the current pose on the first frame
             np.testing.assert_allclose(mv, 0.0, atol=1e-5)
 
+    def test_a_body_added_after_the_first_frame_grows_the_row_staging(self) -> None:
+        """A topology change replaces the TLAS instance rows with a larger buffer; the copy of
+        the previous rows into Last must grow its staging buffer with them instead of
+        overflowing it."""
+        with sapien.Scene() as scene:
+            scene.set_ambient_light([0.2, 0.2, 0.2])
+            builder = scene.create_actor_builder()
+            builder.add_box_visual(
+                half_size=[0.4, 0.4, 0.4],
+                material=sapien.render.RenderMaterial(base_color=[0.7, 0.3, 0.3, 1.0]),
+            )
+            builder.build_kinematic()
+
+            camera = scene.add_camera(
+                "camera", SIZE, SIZE, 1.0, 0.1, 20.0, render_config=rt_config(spp=1, depth=1)
+            )
+            camera.entity.pose = sapien.Pose([-3.0, 0.0, 0.0])
+            render_pictures(scene, camera, ("MotionVector",))
+
+            # frame one sized the TLAS instance rows for a single object
+            builder = scene.create_actor_builder()
+            builder.add_box_visual(
+                half_size=[0.3, 0.3, 0.3],
+                material=sapien.render.RenderMaterial(base_color=[0.3, 0.7, 0.3, 1.0]),
+            )
+            builder.build_kinematic().set_pose(sapien.Pose([0.0, 0.8, 0.0]))
+
+            pics = render_pictures(scene, camera, ("MotionVector", "Segmentation"))
+            # the sky plus both boxes, each with its own per-scene id
+            self.assertEqual(len(np.unique(pics["Segmentation"][..., 1])), 3)
+            np.testing.assert_allclose(pics["MotionVector"], 0.0, atol=1e-5)
+
 
 class RtSharedSceneMotion(unittest.TestCase):
     def test_two_cameras_of_one_scene_see_the_same_object_motion(self) -> None:

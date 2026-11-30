@@ -710,6 +710,9 @@ class TestViewerRenderPanel(unittest.TestCase):
             # the real renderer rejects a value its pack does not accept
             self.render_config[name] = value
 
+        def set_render_config(self, config: "sapien.render.RenderConfig") -> None:
+            self.render_config = config
+
     class _Viewer:
         def __init__(self, config: "sapien.render.RenderConfig"):
             self.window = TestViewerRenderPanel._Window(config)
@@ -775,6 +778,70 @@ class TestViewerRenderPanel(unittest.TestCase):
         self.assertNotIn("internal", names)
         self.assertIn("default", names)
         self.assertIn("rt", names)
+
+    def test_switching_shader_rebuilds_widgets_and_widget_binding_absorbs_range_error(self) -> None:
+        from sapien.utils.viewer.render_window import RenderOptionsWindow, _ParameterBinding
+
+        try:
+            import sapien.internal_renderer  # noqa: F401
+        except ImportError:  # pragma: no cover
+            self.skipTest("the internal renderer widgets are not available")
+
+        config = sapien.render.RenderConfig("default")
+        panel = RenderOptionsWindow()
+        panel.init(self._Viewer(config))
+        panel.build()
+        self.assertIsNotNone(panel.ui_window)
+
+        # Out-of-range UI widget edits must revert silently without crashing the loop.
+        binding = _ParameterBinding(panel, "toneMapper")
+        panel.set_parameter("toneMapper", 1)
+        binding.value = 9
+        self.assertEqual(binding.value, 1)
+
+        # Switching packs invalidates ui_window so the next build() matches the new pack.
+        rt_index = panel.shader_name_list.index("rt")
+        panel.set_shader(rt_index)
+        self.assertIsNone(panel.ui_window)
+        self.assertTrue(panel.is_rt)
+        panel.build()
+        self.assertIsNotNone(panel.ui_window)
+        self.assertEqual(panel.get_parameter("spp"), 32)
+        panel.set_parameter("spp", 8)
+        self.assertEqual(panel.get_parameter("spp"), 8)
+
+    def test_control_window_guards_missing_segmentation_and_batch_camera(self) -> None:
+        try:
+            from sapien.utils.viewer.control_window import ControlWindow
+        except ImportError as exc:
+            self.skipTest(f"ControlWindow dependencies unavailable: {exc}")
+
+        class _ClickWindow:
+            display_picture_names = ["Color"]
+
+            def mouse_click(self, _button: int) -> bool:
+                return True
+
+            def get_picture_size(self, name: str):
+                raise AssertionError(f"should not query missing target {name}")
+
+        ctrl = ControlWindow()
+        ctrl.viewer = type("_V", (), {"window": _ClickWindow(), "scenes": [object()]})()
+        ctrl._handle_click()  # must return early when Segmentation is absent
+
+        cleared = []
+
+        class _BatchCam:
+            render_config = sapien.render.RenderConfig("rt_batch")
+
+            def take_picture(self):
+                raise AssertionError("rt_batch camera has no per-camera renderer")
+
+        ctrl.ui_window = object()
+        ctrl.focused_camera = _BatchCam()
+        ctrl.ui_camera_image = type("_Img", (), {"Clear": lambda _self: cleared.append(True)})()
+        ctrl.build()
+        self.assertEqual(cleared, [True])
 
 
 class TestViewerPackSwitch(unittest.TestCase):

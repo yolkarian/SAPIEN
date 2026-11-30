@@ -10,7 +10,9 @@
 #include "svulkan2/resource/texture.h"
 #include "svulkan2/scene/scene.h"
 #include "svulkan2/shader/shader_pack_instance.h"
+#include <array>
 #include <map>
+#include <memory>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -125,6 +127,28 @@ class Renderer : public RendererBase {
   // per-material draw state (opacity bucket 0=invisible/1=transparent/2=opaque, cullMode)
   // last recorded into command buffers; a change requires re-recording
   std::vector<std::pair<uint8_t, vk::CullModeFlagBits>> mMaterialDrawStates;
+  /** The material inputs the shadow pass reads: base_color alpha, its texture and UV
+   *  transform, and the alpha mode and cutoff. A change alters the silhouette stored in the
+   *  scene's shared shadow maps even when the scene itself was not updated. The texture is a
+   *  weak reference so a replaced texture is not kept alive just to be compared. */
+  struct ShadowCoverage {
+    float baseColorAlpha{};
+    std::array<float, 4> baseColorTransform{0, 0, 1, 1};
+    std::weak_ptr<resource::SVTexture> baseColorTexture;
+    int32_t alphaMode{};
+    float alphaCutoff{};
+    bool operator==(ShadowCoverage const &other) const {
+      auto const sameTexture = [](std::weak_ptr<resource::SVTexture> const &a,
+                                  std::weak_ptr<resource::SVTexture> const &b) {
+        return !a.owner_before(b) && !b.owner_before(a);
+      };
+      return baseColorAlpha == other.baseColorAlpha &&
+             baseColorTransform == other.baseColorTransform &&
+             sameTexture(baseColorTexture, other.baseColorTexture) &&
+             alphaMode == other.alphaMode && alphaCutoff == other.alphaCutoff;
+    }
+  };
+  std::vector<ShadowCoverage> mShadowCoverage;
   // byte stride of customObjectData[]; 0 when the pack declares no custom data
   uint32_t mCustomDataStride{0};
   uint64_t mLastMaterialVersion{0};

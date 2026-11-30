@@ -50,7 +50,10 @@ class _ParameterBinding:
 
     @value.setter
     def value(self, value):
-        self._panel.set_parameter(self._name, value)
+        try:
+            self._panel.set_parameter(self._name, value)
+        except RuntimeError:
+            pass
 
 
 class RenderOptionsWindow(Plugin):
@@ -83,6 +86,7 @@ class RenderOptionsWindow(Plugin):
         self.viewer.render_config = self.window.render_config
         self.viewer.render_target = "Color"
         self.shader_index = index
+        self.ui_window = None
 
     def reset(self):
         self.ui_window = None
@@ -152,12 +156,7 @@ class RenderOptionsWindow(Plugin):
 
     def _setup_shader_dir(self):
         default_shader_dir = Path(self.viewer.render_config.shader_pack)
-
-        default_type = "rast"
-        for x in default_shader_dir.iterdir():
-            if str(x).endswith("camera.rgen"):
-                default_type = "rt"
-                break
+        default_type = "rt" if self.viewer.render_config.kind == "ray_tracing" else "rast"
 
         self.shader_list = []
         self.shader_types = []
@@ -165,19 +164,17 @@ class RenderOptionsWindow(Plugin):
         try:
             all_shader_dir = Path(str(files("sapien").joinpath("vulkan_shader")))
 
-            for f in all_shader_dir.iterdir():
-                if f.is_dir():
-                    # a pack that cannot be a window renderer (a batched pack, which renders only
-                    # through a RenderCameraGroup, or a directory without pack.json) is not listed
-                    if not (f / "pack.json").is_file():
-                        continue
-                    if any("gbuffer.frag" in x.name for x in f.iterdir()):
-                        self.shader_list.append(f)
-                        self.shader_types.append("rast")
-                    if any("camera.rgen" in x.name for x in f.iterdir()):
-                        self.shader_list.append(f)
-                        self.shader_types.append("rt")
-
+            for f in sorted(all_shader_dir.iterdir()):
+                if not f.is_dir() or not (f / "pack.json").is_file():
+                    continue
+                try:
+                    cfg = sapien.render.RenderConfig(str(f))
+                except RuntimeError:
+                    continue
+                if cfg.kind == "batch_ray_tracing":
+                    continue
+                self.shader_list.append(f)
+                self.shader_types.append("rt" if cfg.kind == "ray_tracing" else "rast")
         except Exception:
             pass
 

@@ -707,7 +707,7 @@ class Scene(_Scene):
     def remove_light(self, light):
         self.remove_entity(light.entity)
 
-    def set_environment_map(self, cubemap: str | RenderCubemap):
+    def set_environment_map(self, cubemap: str | RenderCubemap | None):
         if isinstance(cubemap, str):
             self.render_system.cubemap = sapien.render.RenderCubemap(cubemap)
         else:

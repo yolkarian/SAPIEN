@@ -88,17 +88,12 @@ class RenderCameraComponent(sapien.pysapien.Component):
     def get_picture_cuda(self, name: str) -> sapien.pysapien.CudaArray:
         """
         This function transfers the rendered image into a CUDA buffer.
-        
+
         Usage:
-        
-        # use torch backend
-        sapien.set_cuda_tensor_backend("torch")  # called once per process
-        image: torch.Tensor = camera.get_picture_cuda()
-        
-        # use default backend
-        image = camera.get_picture_cuda()
-        torch_tensor = torch.as_tensor(image)
-        
+
+        image = camera.get_picture_cuda("Color")
+        torch_tensor = torch.as_tensor(image, device="cuda")
+
         Warning: The camera must not be destroyed when the GPU tensor is in use by the
         consumer library. Make a copy if needed.
         """
@@ -139,7 +134,7 @@ class RenderCameraComponent(sapien.pysapien.Component):
         ...
     def set_principal_point(self, cx: float, cy: float) -> None:
         ...
-    def set_property(self, name: str, value: bool | int | float | str) -> None:
+    def set_property(self, name: str, value: bool | int | float) -> None:
         """
         Runtime per-camera override of one uniform parameter of this camera's pack.
 
@@ -147,7 +142,7 @@ class RenderCameraComponent(sapien.pysapien.Component):
         creating the camera), as do an unknown name, a wrong type and an out-of-range value. All
         three are checked against the pack's pack.json, before the renderer sees the value.
         """
-    def get_property(self, name: str) -> bool | int | float:
+    def get_property(self, name: str) -> int | float:
         """
         Runtime override of a property, else the config's effective value. A bool parameter reads
         as 0 or 1.
@@ -882,9 +877,9 @@ class RenderConfig:
     """
     def __init__(self, shader_pack: str = 'default', preset: str | None = None) -> None:
         ...
-    def __contains__(self, arg0: str) -> bool:
+    def __contains__(self, name: str) -> bool:
         ...
-    def __delitem__(self, arg0: str) -> None:
+    def __delitem__(self, name: str) -> None:
         ...
     def __eq__(self, arg0: object) -> bool:
         ...
@@ -933,8 +928,8 @@ class RenderConfig:
     @property
     def picture_formats(self) -> dict[str, str]:
         """
-        Render target name -> image format string, e.g. {'Color': 'r8g8b8a8unorm'}. Ray tracing
-        packs do not support it.
+        Render target name -> image format string, e.g. {'Color': 'r8g8b8a8unorm'}. Supported
+        by rasterization and rt_batch packs; standalone ray tracing packs reject non-empty maps.
         """
     @picture_formats.setter
     def picture_formats(self, arg0: dict[str, str]) -> None:
@@ -961,7 +956,7 @@ class RenderConfig:
 class RenderSystem(sapien.pysapien.System):
     ambient_light: numpy.ndarray[typing.Literal[3], numpy.dtype[numpy.float32]]
     batched_render_shared: bool
-    cubemap: RenderCubemap
+    cubemap: RenderCubemap | None
     @typing.overload
     def __init__(self, device: sapien.pysapien.Device | None = None) -> None:
         ...
@@ -980,7 +975,7 @@ class RenderSystem(sapien.pysapien.System):
         ...
     def get_cameras(self) -> list[RenderCameraComponent]:
         ...
-    def get_cubemap(self) -> RenderCubemap:
+    def get_cubemap(self) -> RenderCubemap | None:
         ...
     def get_lights(self) -> list[RenderLightComponent]:
         ...
@@ -992,7 +987,7 @@ class RenderSystem(sapien.pysapien.System):
         ...
     def set_batched_render_shared(self, shared: bool) -> None:
         ...
-    def set_cubemap(self, cubemap: RenderCubemap) -> None:
+    def set_cubemap(self, cubemap: RenderCubemap | None) -> None:
         ...
     @property
     def _internal_scene(self) -> sapien.pysapien.internal_renderer.Scene:

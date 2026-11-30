@@ -92,12 +92,14 @@ Viewer copies the config it is given.
 | `camera.set_property(name, value)` / `camera.get_property(name)` | unchanged; both now read the pack's `pack.json` |
 
 ```python
-config = sapien.render.RenderConfig("rt")
-config["spp"] = 32
-config["maxDepth"] = 8
-config.denoiser = "oidn"
-config.picture_formats = {"Color": "r16g16b16a16Sfloat"}  # rasterization only
-camera = scene.add_camera("camera", 640, 480, 1.0, 0.01, 100.0, render_config=config)
+rt_config = sapien.render.RenderConfig("rt")
+rt_config["spp"] = 32
+rt_config["maxDepth"] = 8
+rt_config.denoiser = "oidn"
+camera = scene.add_camera("camera", 640, 480, 1.0, 0.01, 100.0, render_config=rt_config)
+
+raster_config = sapien.render.RenderConfig("default")
+raster_config.picture_formats = {"Color": "r16g16b16a16Sfloat"}  # rasterization and rt_batch; standalone rt raises
 
 sapien.render.set_default_render_config("viewer", sapien.render.RenderConfig("rt"))
 ```
@@ -125,10 +127,11 @@ config["spp"] = 4
 ```
 
 Defaults also moved: `spp=32`, `maxDepth=8`, `aperture=0.0`, `focusPlane=1.0`,
-`russianRoulette=False`, `russianRouletteMinBounces=2`, `exposure=1.0` and
-`toneMapper=2` are now the `pack.json` defaults of the `rt` pack rather than
-hard-coded SAPIEN values, and the `rt_batch` `toneMapper` default is 0. A pack
-that declares a different default renders that default.
+`russianRoulette=True` (changed from `False`), `russianRouletteMinBounces=2`,
+`clampIndirect=0.0`, `lightSampling="mis"`, `exposure=1.0` and `toneMapper=2`
+are now the `pack.json` defaults of the `rt` pack rather than hard-coded SAPIEN
+values, and the `rt_batch` `toneMapper` default is 0. A pack that declares a
+different default renders that default.
 
 `camera.set_property` accepts uniform parameters only; a variant parameter raises
 telling you to set it on the `RenderConfig` before creating the camera, and
@@ -138,6 +141,18 @@ telling you to set it on the `RenderConfig` before creating the camera, and
 edited `pack.json` is read again.
 
 Old examples may use `sapien.render_config`; that module does not exist.
+
+### Materials (OpenPBR) and post-processing
+
+`RenderMaterial` now follows OpenPBR Surface 1.1: `specular` is replaced by
+`specular_weight` (`2 * s` for dielectrics at the new default `ior=1.5`, `1.0`
+for metals), `transmission_roughness` and `diffuse_texture` are removed (use
+`base_color_texture`), and `base_color.a` is coverage controlled by `alpha_mode`
+(`"blend"` default in Python/C++, `"opaque"` for glTF OPAQUE, `"mask"` with
+`alpha_cutoff`) alongside `two_sided` and `transmission_color`/`transmission_depth`.
+Custom ray-tracing packs no longer read `postprocessing.comp`; list compute passes
+under `"post"` in `pack.json` (e.g. `"post": ["tonemap"]`) and remove
+`exposure`/`toneMapper` from ray-gen push constants.
 
 ## Viewer rendering
 

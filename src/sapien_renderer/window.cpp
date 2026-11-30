@@ -215,7 +215,7 @@ RenderConfig SapienRendererWindow::getRenderConfig() const {
   for (auto const &[name, value] : mRenderConfig.getProperties()) {
     auto const it = std::find_if(parameters.begin(), parameters.end(),
                                  [&](RenderConfigParameter const &p) { return p.name == name; });
-    if (it == parameters.end()) {
+    if (it == parameters.end() || it->kind != "uniform") {
       continue;
     }
     if (it->type == "float") {
@@ -598,14 +598,13 @@ float SapienRendererWindow::getCameraPropertyFloat(std::string const &name) cons
 }
 
 void SapienRendererWindow::setCameraProperty(std::string const &name, float property) {
-  mSVulkanRenderer->setCustomProperty(name, property);
   if (mSVulkanRenderer->getCustomPropertyType(name) ==
       svulkan2::renderer::CustomPropertyType::eFloat) {
     mRenderConfig.setParameter(name, property);
   }
+  mSVulkanRenderer->setCustomProperty(name, property);
 }
 void SapienRendererWindow::setCameraProperty(std::string const &name, int property) {
-  mSVulkanRenderer->setCustomProperty(name, property);
   if (mSVulkanRenderer->getCustomPropertyType(name) ==
       svulkan2::renderer::CustomPropertyType::eInt) {
     // a bool uniform travels as an int specialization constant; keep the parameter a bool
@@ -616,6 +615,7 @@ void SapienRendererWindow::setCameraProperty(std::string const &name, int proper
                                          ? PackValue(property != 0)
                                          : PackValue(property));
   }
+  mSVulkanRenderer->setCustomProperty(name, property);
 }
 
 void SapienRendererWindow::setCameraTexture(std::string const &name,
@@ -880,6 +880,7 @@ svulkan2::renderer::RTRenderer::DenoiserType SapienRendererWindow::getDenoiserTy
 void SapienRendererWindow::setDenoiserType(svulkan2::renderer::RTRenderer::DenoiserType type) {
   if (auto r = dynamic_cast<svulkan2::renderer::RTRenderer *>(mSVulkanRenderer.get())) {
     r->enableDenoiser(type, "HdrColor", "Albedo", "Normal");
+    mRenderConfig.setDenoiser(type);
   }
 }
 

@@ -8,8 +8,8 @@
 
 SAPIEN's render module supports both rasterization and ray tracing through shader
 packs. There is no renderer object to pass into the scene in current SAPIEN;
-configure global render options through `sapien.render` before creating
-cameras or viewers.
+configure render options per camera or viewer with `sapien.render.RenderConfig`
+(or set process-wide defaults with `sapien.render.set_default_render_config`).
 
 In this tutorial, you will learn how to:
 
@@ -149,8 +149,9 @@ sums to `HdrColor` at every pixel.
 ## Post-processing and presets
 
 The `rt` pack runs the built-in post-processing chain `["bloom", "color_grade", "tonemap", "lens"]`
-on `HdrColor` to produce `Color`. All new effects default to identity (off) and can be adjusted at
-runtime via `camera.set_property(...)` without resetting path-tracing accumulation:
+on `HdrColor` to produce `Color`. All new effects default to identity (off), and every post-pass
+parameter (including `exposure` and `toneMapper`) can be adjusted at runtime via
+`camera.set_property(...)` without resetting path-tracing accumulation:
 
 - **Bloom**: `bloomIntensity` (default `0`), `bloomThreshold`, `bloomRadius`, `bloomKnee`.
 - **Color grading**: `exposureEV` (stops), `whiteBalanceTemp` (Kelvin, default `6500`),
@@ -200,7 +201,7 @@ glass = sapien.render.RenderMaterial(
    roughness=0.02,
    metallic=0.0,
    transmission=1.0,
-   ior=1.45,
+   ior=1.5,
 )
 glass.transmission_color = [0.8, 0.9, 1.0]
 
@@ -296,8 +297,9 @@ writing that row (or `camera_group.set_cuda_pose(camera, pose)`) before
 `group.update_render()`. Cameras mounted on PhysX GPU bodies are
 auto-attached and reuse their PhysX parent pose row; they cannot be configured.
 Dynamic bodies in implicitly discovered shared scenes are also bound to their
-PhysX GPU rows and require `set_cuda_poses()`. CPU-owned static bodies and
-point clouds are sealed snapshots; mutate them only after destroying the group.
+PhysX GPU rows and require `set_cuda_poses()`. CPU-owned static bodies, point clouds, and per-body draw state (`visibility`,
+`shading_mode`, `cast_shadow`) are sealed at `gpu_init()`; mutate them only
+before `gpu_init()` or after destroying the group.
 Camera projection/intrinsics (fov, near/far, principal point, skew,
 perspective/ortho) stay CPU real-time in every mode. Light color, spot
 inner/outer FOV, parallelogram shape, shadow near/far, directional shadow
@@ -370,9 +372,10 @@ all raise. Read pictures from the camera group instead.
 - Different camera groups of one `RenderSystemGroup` may use different kinds,
   for example one raster group and one `rt_batch` group.
 - Uniform parameters come from the config and apply to the whole group:
-  `config["exposure"]` (default 1.0), `config["toneMapper"]` (default 0, 0 gamma
-  2.2, 1 sRGB, 2 ACES) and `config["spp"]` (default 1, 1..32 primary-ray
-  samples). Variant parameters — `shading`, `shadows`, `maxShadowLights` —
+  `config["exposure"]` (default 1.0), `config["toneMapper"]` (default 0: `0` gamma
+  2.2, `1` sRGB, `2` ACES, `3` Khronos PBR Neutral, `4` AgX, `5` Filmic) and
+  `config["spp"]` (default 1, 1..32 primary-ray samples). Variant parameters —
+  `shading`, `shadows`, `maxShadowLights` —
   select shader source and are fixed when the group renderer is built.
   `camera.set_property` raises for a batch camera, and a uniform the shader does
   not declare raises at `gpu_init()` naming the parameter and the pack.
@@ -429,8 +432,10 @@ shader source.
 The `shadows` bool variant defines `SHADOWS`: one hard shadow ray per light for the
 first `maxShadowLights` (default 4) lights facing the surface point, in the order
 point, directional, spot, parallelogram; later lights are unshadowed. Shadow rays
-follow the same alpha semantics as the camera's coverage: OPAQUE blocks, a MASK
-cut-out passes, and a BLEND surface passes the fraction its alpha leaves uncovered
+follow the same coverage semantics as primary rays (base-colour alpha multiplied
+by the body's `visibility` / `1 - object.transparency`): OPAQUE blocks unless
+`visibility < 1`, a MASK cut-out passes, and a BLEND (or partially visible)
+surface passes the uncovered fraction
 (drawn deterministically per pixel, sample and triangle, so a frame repeats exactly).
 Transmission is not modelled: a covered surface blocks a batch shadow ray from either
 side. The `spp`
