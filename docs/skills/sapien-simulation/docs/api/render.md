@@ -75,9 +75,9 @@ Agent-facing compact API table. Source of truth is checked-in `.pyi`/wrapper sou
 
 | Member | Type | Use | Notes |
 |---|---|---|---|
-| `cast_shadow` | `bool` | Whether the body casts shadows in rasterization and ray tracing (`True` by default). | `False`: shadow rays and shadow maps ignore it; it stays visible (also in reflections and through glass) and path-traced bounces still hit it, so it still darkens ambient light. |
-| `shading_mode` | `int` |  |  |
-| `visibility` | `float` |  |  |
+| `cast_shadow` | `bool` | Whether the body casts shadows in rasterization and ray tracing (`True` by default). | `False`: shadow rays and shadow maps ignore it; it stays visible (also in reflections and through glass) and path-traced bounces still hit it, so it still darkens ambient light. Setup-only for a sealed `RenderSystemGroup`: set it before `gpu_init()`, because the group records shadow draws and acceleration structures then. |
+| `shading_mode` | `int` | Rasterization G-buffer shading mode (`0` by default). | Setup-only for a sealed `RenderSystemGroup`: set before `gpu_init()`, because the group bakes G-buffer draw calls then. |
+| `visibility` | `float` | Per-body visibility multiplier in `[0, 1]` (`1.0` by default). | Setup-only for a sealed `RenderSystemGroup`: set before `gpu_init()`, because the group bakes visibility into recorded draws and object tables then. |
 
 ### Methods/properties
 
@@ -148,6 +148,7 @@ image width/height ratio, including portrait images.
 | `ortho_right` | property | `ortho_right(self) -> float` |  |  |
 | `ortho_top` | property | `ortho_top(self) -> float` |  |  |
 | `pose_mode` | property | `pose_mode(self) -> Literal['static', 'cpu', 'cuda']` | Read-only configured pose mode. | `'static'`/`'cpu'`/`'cuda'`; configured via `RenderCameraGroup.set_pose_mode`. |
+| `render_config` | property | `render_config(self) -> RenderConfig` | Copy of the render config the camera copied at construction. | Editing the copy does not change the camera. |
 | `set_far` | method | `set_far(self, far: float) -> None` |  |  |
 | `set_focal_lengths` | method | `set_focal_lengths(self, fx: float, fy: float) -> None` |  |  |
 | `set_fovx` | method | `set_fovx(self, fov: float, compute_y: bool=True) -> None` |  |  |
@@ -716,7 +717,7 @@ textured light rejects `texture=None` without mutation; detached lights accept i
 
 - Use: Batched render group over multiple RenderSystems; can bind CUDA poses.
 - Bases: `-`
-- Lifecycle note: supports a context manager. Construct, optionally `set_cuda_poses()` when GPU objects or mounted cameras exist, create every camera group, configure each free camera's pose mode via `RenderCameraGroup.set_pose_mode()` and each light's via `RenderLightComponent.set_pose_mode()`, then call `gpu_init()` once. Initialization resolves final output selections (including implicit shared scenes), validates their PhysX GPU systems, binds dynamic bodies and mounted cameras, prepares resources, snapshots static/cuda/cpu-mode state, seeds `'cuda'`-mode camera pose rows, and seals ownership. Afterwards `update_render()` owns every grouped transform: CPU component refresh (raises on static-pose tampering) → dirty CPU camera/scene-light uploads (zero when nothing changed) → Vulkan→CUDA handoff → CUDA transform patch (object transforms + mounted/cuda camera view matrices) → CUDA→Vulkan handoff; `take_picture()` only draws and copies. Camera/light/point-cloud CPU setters that affect sealed snapshots raise, as do later entity-pose changes on the next `scene.update_render()`. Camera projection/intrinsics and light color/FOV/shape/shadow-parameter/ambient stay CPU real-time; setup-only fields (shadow enable, shadow map size, light texture, `set_gpu_pose_batch_index`, `set_scenes`) raise after `gpu_init()`. Steady-state calls before `gpu_init()` raise.
+- Lifecycle note: supports a context manager. Construct, optionally `set_cuda_poses()` when GPU objects or mounted cameras exist, create every camera group, configure each free camera's pose mode via `RenderCameraGroup.set_pose_mode()` and each light's via `RenderLightComponent.set_pose_mode()`, then call `gpu_init()` once. Initialization resolves final output selections (including implicit shared scenes), validates their PhysX GPU systems, binds dynamic bodies and mounted cameras, prepares resources, snapshots static/cuda/cpu-mode state, seeds `'cuda'`-mode camera pose rows, and seals ownership and per-body draw state (`visibility`, `shading_mode`, `cast_shadow`). Afterwards `update_render()` owns every grouped transform: CPU component refresh (raises on static-pose tampering) → dirty CPU camera/scene-light uploads (zero when nothing changed) → Vulkan→CUDA handoff → CUDA transform patch (object transforms + mounted/cuda camera view matrices) → CUDA→Vulkan handoff; `take_picture()` only draws and copies. Camera/light/point-cloud CPU setters that affect sealed snapshots raise, as do later entity-pose changes on the next `scene.update_render()`. Camera projection/intrinsics and light color/FOV/shape/shadow-parameter/ambient stay CPU real-time; setup-only fields (body `visibility`, `shading_mode`, `cast_shadow`, light shadow enable, light shadow map size, light texture, `set_gpu_pose_batch_index`, `set_scenes`) raise after `gpu_init()`. Steady-state calls before `gpu_init()` raise.
 
 ### Methods/properties
 
@@ -726,7 +727,7 @@ textured light rejects `texture=None` without mutation; detached lights accept i
 | `is_closed` | property | `is_closed(self) -> bool` | Terminal lifecycle state. |  |
 | `create_camera_group` | method | `create_camera_group(self, cameras: list[RenderCameraComponent], picture_names: list[str]) -> RenderCameraGroup` | Create a batched camera group. |  |
 | `set_cuda_poses` | method | `set_cuda_poses(self, pose_buffer: sapien.CudaArray) -> None` | Bind a RenderSystemGroup to a PhysX CUDA pose buffer. | Direct GPU render path; no sync_poses_gpu_to_cpu needed. The buffer must live on the group's device; `gpu_init()`/`update_render()` raise `RuntimeError` otherwise. |
-| `gpu_init` | method | `gpu_init(self) -> None` | One-time initialization and seal; call after `set_cuda_poses`, `create_camera_group`, and `set_pose_mode`. | Prepares resources, seeds CPU snapshots and `'cuda'`-mode camera rows, seals ownership, freezes topology. |
+| `gpu_init` | method | `gpu_init(self) -> None` | One-time initialization and seal; call after `set_cuda_poses`, `create_camera_group`, `set_pose_mode`, and every body `visibility`/`shading_mode`/`cast_shadow` assignment. | Prepares resources, seeds CPU snapshots and `'cuda'`-mode camera rows, seals ownership and per-body draw state, freezes topology. |
 | `set_cuda_stream` | method | `set_cuda_stream(self, stream: int) -> None` | CUDA stream for the group's and its camera groups' CUDA work. | Use the PhysX system's stream so `update_render()` reads poses its fetches wrote. Must belong to the group's device; another device's stream raises `RuntimeError`. Its camera groups switch with it, and the new stream then waits for work already queued on the previous one. |
 | `update_render` | method | `update_render(self) -> None` | Transfer poses from the buffer given to `set_cuda_poses` into the render systems (object transforms, mounted and cuda-mode camera views, RT instances). | The CUDA transfer runs after work already on the group's stream without blocking the host. When CPU camera or light state changed since the previous call (`'cpu'`-mode camera moves, projection or light edits), it first waits on the host for the group's in-flight `take_picture()`. Releases the GIL. Reads `cuda_rigid_body_data` exactly; no implicit PhysX fetch. |
 | `__init__` | method | `__init__(self, systems: list[RenderSystem]) -> None` |  | All systems must share one device; otherwise raises `RuntimeError`. Build one group per device. |
@@ -896,6 +897,7 @@ textured light rejects `texture=None` without mutation; detached lights accept i
 | `pose_transport` | property | `pose_transport(self) -> str` | Active Viewer pose transport. |  |
 | `pose_transfer_bytes` | property | `pose_transfer_bytes(self) -> int` | Cumulative pose D2H bytes for the active transport. | Staged transfers are 28 bytes per unique rendered GPU pose per submission. |
 | `render` | method | `render(self, target_name: str, ui_windows: list[sapien.internal_renderer.UIWidget]=[]) -> None` |  |  |
+| `render_config` | property | `render_config(self) -> RenderConfig` | Copy of the render config the window was built with. |  |
 | `resize` | method | `resize(self, width: int, height: int) -> None` |  |  |
 | `set_camera_orthographic_parameters` | method | `set_camera_orthographic_parameters(self, near: float, far: float, top: float) -> None` |  |  |
 | `set_camera_parameters` | method | `set_camera_parameters(self, near: float, far: float, fovy: float) -> None` |  |  |
@@ -909,6 +911,7 @@ textured light rejects `texture=None` without mutation; detached lights accept i
 | `set_drop_callback` | method | `set_drop_callback(self, callback: Callable[[list[str]], None]) -> None` |  |  |
 | `set_focus_callback` | method | `set_focus_callback(self, callback: Callable[[int], None]) -> None` |  |  |
 | `set_intrinsic_parameters` | method | `set_intrinsic_parameters(self, near: float, far: float, fx: float, fy: float, cx: float, cy: float, skew: float) -> None` |  |  |
+| `set_render_config` | method | `set_render_config(self, render_config: RenderConfig) -> None` | Replace the renderer with one built from `render_config`. | Explicit parameter assignments the new pack also declares with a compatible type carry over; everything else takes the new pack's `pack.json` defaults. |
 | `set_scene` | method | `set_scene(self, scene: sapien.Scene) -> None` |  | The scene must render on the window's device (the default render device); otherwise `RuntimeError`. |
 | `set_scenes` | method | `set_scenes(self, scenes: list[sapien.Scene]) -> None` | Select base scenes plus associated shared scenes once. | No render offsets are applied. Scenes must render on the window's device (the default render device); otherwise `RuntimeError`. |
 | `configure_physx_gpu_rendering` | method | `configure_physx_gpu_rendering(self, physx_system: sapien.physx.PhysxGpuSystem, transport: Literal['auto', 'direct', 'staged', 'cpu-debug']='auto') -> None` | Configure Viewer pose transport. | Auto selects same-device direct or cross-device staged raster/RT transport. |

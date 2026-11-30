@@ -114,7 +114,9 @@ camera.
   Set `body.cast_shadow = False` on a `RenderBodyComponent` to make shadow rays and shadow
   maps ignore an object (in both ray tracing and rasterization). It stays visible, also in
   reflections and through glass, and paths that bounce into it still hit it, so it still
-  darkens ambient light and the BSDF-sampled part of environment light.
+  darkens ambient light and the BSDF-sampled part of environment light. With
+  `RenderSystemGroup`, set it before `gpu_init()`: the group records shadow draws and
+  instance masks then, so a later change raises.
 - **Russian roulette** (`russianRoulette`) is on by default: after
   `russianRouletteMinBounces` bounces, paths of low weight end at random and the survivors
   are weighted up, which keeps the image unbiased.

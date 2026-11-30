@@ -78,16 +78,22 @@ Object::getCustomTextureArray(std::string const &name) const {
 }
 
 void Object::setTransparency(float transparency) {
-  if (transparency >= 1.f && mTransparency < 1.f) {
-    mScene->updateVersion();
-  } else if (transparency < 1.f && mTransparency >= 1.f) {
-    mScene->updateVersion();
-  } else if (transparency <= 0.f && mTransparency > 0.f) {
-    mScene->updateVersion();
-  } else if (transparency > 0.f && mTransparency <= 0.f) {
-    mScene->updateVersion();
+  if (mTransparency == transparency) {
+    return;
   }
+  bool topologyChanged =
+      (transparency >= 1.f && mTransparency < 1.f) ||
+      (transparency < 1.f && mTransparency >= 1.f) ||
+      (transparency <= 0.f && mTransparency > 0.f) ||
+      (transparency > 0.f && mTransparency <= 0.f);
   mTransparency = transparency;
+  if (topologyChanged) {
+    mScene->updateVersion();
+  } else if (transparency > 0.f && transparency < 1.f) {
+    // Non-boundary edits still change Objects[].transparency for ray tracing and require
+    // refreshing the object buffer and restarting sample accumulation.
+    mScene->updateRenderVersion();
+  }
 }
 
 void Object::setCastShadow(bool castShadow) {

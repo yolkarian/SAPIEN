@@ -1497,20 +1497,27 @@ void BatchedRenderSystem::gpuInit() {
   }
 
   // Seal grouped state: bodies without a CUDA pose source and point clouds become
-  // one-time snapshots; lights seal their setup-only fields and, in static pose mode,
-  // their pose. Color/FOV/shape/shadow-parameter setters stay CPU real-time. The
-  // Viewer's fixed-scene group is CPU-managed by design and does not seal.
+  // one-time snapshots, every body's draw state (visibility, shading_mode, cast_shadow) is
+  // frozen (it is baked into recorded passes, object tables, and acceleration structures),
+  // and lights seal their setup-only fields and, in static pose mode, their pose.
+  // Color/FOV/shape/shadow-parameter setters stay CPU real-time. The Viewer's fixed-scene
+  // group is CPU-managed by design and does not seal.
   if (!mFixedRenderScene) {
     std::unordered_set<SapienRenderBodyComponent *> gpuSourced;
     for (auto const &body : mGpuSourcedBodies) {
       gpuSourced.insert(body.get());
     }
     std::unordered_set<SapienRenderBodyComponent *> sealedBodies;
+    std::unordered_set<SapienRenderBodyComponent *> sealedDrawStateBodies;
     std::unordered_set<PointCloudComponent *> sealedPointClouds;
     std::unordered_set<SapienRenderLightComponent *> sealedLights;
     for (auto const &selection : mRenderSceneSystems) {
       for (auto const &system : selection) {
         for (auto const &body : system->getRenderBodyComponents()) {
+          if (sealedDrawStateBodies.insert(body.get()).second) {
+            body->internalSealGroupState();
+            mSealedGroupStateBodies.push_back(body);
+          }
           if (!gpuSourced.contains(body.get()) && sealedBodies.insert(body.get()).second) {
             body->internalSealStaticPose();
             mSealedStaticBodies.push_back(body);
@@ -1870,6 +1877,9 @@ void BatchedRenderSystem::closeImpl() {
   for (auto const &body : mSealedStaticBodies) {
     body->internalReleaseStaticPoseSeal();
   }
+  for (auto const &body : mSealedGroupStateBodies) {
+    body->internalReleaseGroupStateSeal();
+  }
   for (auto const &pointCloud : mSealedPointClouds) {
     pointCloud->internalReleaseStaticPoseSeal();
   }
@@ -1880,6 +1890,7 @@ void BatchedRenderSystem::closeImpl() {
   mGpuSourcedBodies.clear();
   mSealedShapes.clear();
   mSealedStaticBodies.clear();
+  mSealedGroupStateBodies.clear();
   mSealedPointClouds.clear();
   mSealedLights.clear();
   mSystems.clear();
