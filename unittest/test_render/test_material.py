@@ -78,7 +78,7 @@ class TestMaterial(unittest.TestCase):
         transmission = 0.2
         transmission_color = np.random.rand(3)
         transmission_depth = 0.05
-        ior = 1.5
+        ior = 1.33  # not the default (1.5), so a setter that does nothing fails
         coat_weight = 0.6
         coat_color = np.random.rand(3)
         coat_roughness = 0.25
