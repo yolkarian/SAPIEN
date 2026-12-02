@@ -30,6 +30,7 @@ CudaLib::CudaLib() {
   bindSymbol(cuCtxPushCurrent, load("cuCtxPushCurrent_v2"));
   bindSymbol(cuCtxPopCurrent, load("cuCtxPopCurrent_v2"));
   bindSymbol(cuStreamGetCtx, load("cuStreamGetCtx"));
+  bindSymbol(cuPointerGetAttribute, load("cuPointerGetAttribute"));
   bindSymbol(cuEventCreate, load("cuEventCreate"));
   // The unversioned cuEventDestroy keeps its CUDA 3 behavior and waits until the whole device is
   // idle; _v2 returns at once and frees an event still in flight once it completes.

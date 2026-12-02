@@ -1,3 +1,4 @@
+import ctypes
 import gc
 import subprocess
 import sys
@@ -163,39 +164,77 @@ class TestCudaArray(unittest.TestCase):
             array.__cuda_array_interface__["data"],
         )
 
+    # Wraps a PhysX device pointer of `device` through __cuda_array_interface__ in a new
+    # interpreter and checks the device it reports. It also records whether wrapping it made
+    # cuda:0's primary context active, read through the driver so that nothing else creates it.
+    _FRESH_PROCESS_SCRIPT = textwrap.dedent(
+        """
+        import ctypes
+        import sys
+
+        import sapien
+
+        device_name, expected_id = sys.argv[1], int(sys.argv[2])
+        libcuda = ctypes.CDLL("libcuda.so")
+
+        def device0_active() -> bool:
+            device, flags, active = ctypes.c_int(), ctypes.c_uint(), ctypes.c_int()
+            assert libcuda.cuDeviceGet(ctypes.byref(device), 0) == 0
+            assert libcuda.cuDevicePrimaryCtxGetState(
+                device, ctypes.byref(flags), ctypes.byref(active)) == 0
+            return bool(active.value)
+
+        sapien.physx.enable_gpu()
+        physx = sapien.physx.PhysxGpuSystem(sapien.Device(device_name))
+        scene = sapien.Scene([physx])
+        builder = scene.create_actor_builder()
+        builder.add_box_collision(half_size=[0.1, 0.1, 0.1])
+        builder.build()
+        physx.gpu_init()
+        data = physx.cuda_rigid_body_data
+
+        class View:
+            __cuda_array_interface__ = {
+                "shape": tuple(data.shape),
+                "strides": tuple(data.strides),
+                "typestr": "<f4",
+                "data": (data.ptr, False),
+                "version": 2,
+            }
+
+        before = device0_active()
+        array = sapien.CudaArray(View())
+        assert array.ptr == data.ptr, (array.ptr, data.ptr)
+        assert array.cuda_id == data.cuda_id == expected_id, (array.cuda_id, data.cuda_id)
+        assert device0_active() == before, "wrapping the pointer activated cuda:0"
+        del array, data
+        """
+    )
+
+    def _wrap_in_fresh_process(self, device: str, expected_id: int) -> None:
+        result = subprocess.run(
+            [sys.executable, "-c", self._FRESH_PROCESS_SCRIPT, device, str(expected_id)],
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_interface_pointer_in_a_fresh_process(self) -> None:
         """Wrap a device pointer of PhysX through __cuda_array_interface__ before any library
         has made a CUDA context current on the Python thread. The pointer query ran without a
         current context there and called every device pointer invalid; earlier tests that use
         Torch made the context current and hid it, so this runs in a new interpreter."""
-        script = textwrap.dedent(
-            """
-            import sapien
+        self._wrap_in_fresh_process("cuda:0", 0)
 
-            sapien.physx.enable_gpu()
-            physx = sapien.physx.PhysxGpuSystem(sapien.Device("cuda"))
-            scene = sapien.Scene([physx])
-            builder = scene.create_actor_builder()
-            builder.add_box_collision(half_size=[0.1, 0.1, 0.1])
-            builder.build()
-            physx.gpu_init()
-            data = physx.cuda_rigid_body_data
-
-            class View:
-                __cuda_array_interface__ = {
-                    "shape": tuple(data.shape),
-                    "strides": tuple(data.strides),
-                    "typestr": "<f4",
-                    "data": (data.ptr, False),
-                    "version": 2,
-                }
-
-            array = sapien.CudaArray(View())
-            assert array.ptr == data.ptr and array.cuda_id == data.cuda_id
-            del array, data
-            """
-        )
-        result = subprocess.run(
-            [sys.executable, "-c", script], capture_output=True, text=True, timeout=300
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
+    def test_interface_pointer_of_a_second_device_in_a_fresh_process(self) -> None:
+        """The same on cuda:1: the query must report cuda:1 without making cuda:0's context
+        active. Answering it from the current device's primary context created cuda:0's context
+        (memory on another rank's GPU) and kept it for the rest of the process."""
+        libcuda = ctypes.CDLL("libcuda.so")
+        count = ctypes.c_int()
+        if libcuda.cuInit(0) != 0 or libcuda.cuDeviceGetCount(ctypes.byref(count)) != 0:
+            self.skipTest("CUDA driver unavailable")
+        if count.value < 2:
+            self.skipTest("needs two CUDA devices")
+        self._wrap_in_fresh_process("cuda:1", 1)
