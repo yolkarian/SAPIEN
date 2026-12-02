@@ -214,7 +214,10 @@ float sapienSampleBilateralAO(sampler2D aoTex, sampler2D depthTex, vec2 uv, floa
     }
   }
 
-  float rawAO = weightSum > 1e-5 ? (sum / weightSum) : texture(aoTex, uv).x;
+  // No tap at this pixel's depth: a feature thinner than the AO texel grid (a wire in front of a
+  // wall) has only taps of the surface behind it, whose occlusion is not its own, so it stays
+  // unoccluded instead of taking the background's crease.
+  float rawAO = weightSum > 1e-5 ? (sum / weightSum) : 1.0;
   return mix(1.0, clamp(rawAO, 0.0, 1.0), s);
 }
 
