@@ -8,6 +8,7 @@
 #include "sapien/scene.h"
 #include <functional>
 #include <optional>
+#include <unordered_map>
 #include <svulkan2/core/context.h>
 #include <svulkan2/renderer/renderer.h>
 #include <svulkan2/renderer/rt_renderer.h>
@@ -181,6 +182,9 @@ private:
   std::vector<uint64_t> mRenderSceneVersions;
   uint64_t mAggregateRenderSceneVersion{};
   std::shared_ptr<svulkan2::scene::Scene> mRenderScene;
+  // render version of each scene when this window last drew it: equal at the next render()
+  // means nothing stepped the scene in between, i.e. the loop is paused
+  std::unordered_map<svulkan2::scene::Scene const *, uint64_t> mDrawnRenderVersions;
   std::shared_ptr<physx::PhysxSystemGpu> mPhysxGpuSystem;
   bool mAutoDetectedPhysxGpuSystem{};
   std::unique_ptr<ViewerPoseTransport> mPoseTransportImpl;

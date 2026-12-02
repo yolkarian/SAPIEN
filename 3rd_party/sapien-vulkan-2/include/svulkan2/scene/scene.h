@@ -154,6 +154,11 @@ public:
   void updateModelMatrices();
   /** true when a local transform or the set of nodes changed since updateModelMatrices() */
   bool isModelMatrixUpdatePending() const;
+  /** true when the last updateModelMatrices() saw a change: one more call lets
+   *  prevWorldModelMatrix catch up with worldModelMatrix. A loop that renders without calling
+   *  updateModelMatrices() (a paused viewer) calls it again after drawing the change, so the next
+   *  frame reports no motion; calling it before that frame would erase the frame's motion. */
+  bool isModelMatrixSettling() const { return mModelMatricesSettling; }
 
   /** called to order shadow lights before non-shadow lights */
   void reorderLights();
@@ -171,12 +176,16 @@ public:
    *  without submitting; true when anything was recorded. The caller owns submission, the
    *  barriers, and the TLAS refit (core::TLAS::RecordUpdates). Requires built RT resources. */
   bool recordBLASRefits(vk::CommandBuffer commandBuffer);
-  /** once per render version: PrevTlasInstances <- LastTlasInstances, then the TLAS instance
-   *  rows of this version -> LastTlasInstances, so every camera of the scene and every render
-   *  call of one version read the same previous-frame transforms; the first snapshot after the
-   *  tables were built seeds Last with this version's rows, so that frame reports no motion.
-   *  Record it into the command buffer of a frame that is submitted right away, after the
-   *  instance buffer holds the frame's rows; true when anything was recorded. */
+  /** once per render version: PrevTlasInstances <- LastTlasInstances, so every camera of the
+   *  scene and every render call of one version read the same previous-frame transforms.
+   *  LastTlasInstances <- the current instance rows, unless the last updateTLAS() wrote Last
+   *  itself: that update writes the previous version's rows from the host, in lockstep with the
+   *  camera history, only when it wrote the instance rows from the host too. A device-written
+   *  instance buffer (CUDA through an external buffer, or a compute shader) is instead copied
+   *  here, after its writer ran. The first snapshot after the tables were built seeds Last with
+   *  this version's rows, so that frame reports no motion. Record it into the command buffer of
+   *  a frame that is submitted right away, after the instance buffer holds the frame's rows;
+   *  true when anything was recorded. */
   bool recordPrevTLASSnapshot(vk::CommandBuffer commandBuffer);
   /** recordPrevTLASSnapshot() in a command buffer of its own, submitted to the queue at once:
    *  call it right before submitting a trace. Preparing resources records no snapshot, so rows
@@ -339,14 +348,20 @@ protected:
       std::vector<AccelerationStructureBuild> const &builds);
 
   void updateDynamicBLAS();
+  /** upload and refit the TLAS as one submission, waited for before the next one reuses its
+   *  command buffer and staging rows. `useDeviceTransforms` refits from rows another writer
+   *  fills. Otherwise the host writes the current world matrices and, when the instance buffer
+   *  is not external, also writes Last with the previous version's rows; see
+   *  recordPrevTLASSnapshot() for why the two cases differ. */
   void updateTLAS(bool useDeviceTransforms);
   /** record the refits of the deformable and point-set BLASes; true when any was recorded */
   bool recordDynamicBLASUpdates(vk::CommandBuffer commandBuffer);
   void createRTStorageBuffers(StructDataLayout const &geometryInstanceBufferLayout);
   void updateRTStorageBuffers();
   bool recordPrevTLASSnapshotLocked(vk::CommandBuffer commandBuffer);
-  /** copies the previous render version's instance rows into Last from a staging buffer; the
-   *  render-step snapshot rotates Last into Prev afterwards */
+  /** copies the previous render version's rows of `rows` into Last through a staging buffer, into
+   *  the command buffer updateTLAS() is recording; the render-step snapshot rotates Last into
+   *  Prev afterwards */
   void recordPrevRowCopyLocked(void const *rows, vk::DeviceSize bytes);
 
   // ray tracing resources
@@ -359,11 +374,11 @@ protected:
   uint64_t mTLASSnapshotRenderVersion{0};
   // false until the buffers hold rows of a rendered frame; the first snapshot seeds both
   bool mTLASSnapshotInitialized{false};
-  // staging of the previous-row copy, reused once the submission that reads it has finished
+  // staging of the previous-row copy, reused once the submission that read it has finished
   std::unique_ptr<core::Buffer> mPrevTLASRowStagingBuffer;
-  vk::UniqueFence mPrevTLASRowFence;
-  // the AS update submission carries a previous-row copy, so it signals mPrevTLASRowFence
-  bool mPrevRowCopyRecorded{false};
+  // whether the last updateTLAS() wrote Last with the previous version's host rows; if not, the
+  // render-step snapshot copies the instance rows instead
+  bool mTLASRowsHostWritten{false};
   std::vector<vk::Buffer> mVertexBuffers;
   std::vector<vk::Buffer> mIndexBuffers;
   std::vector<std::tuple<vk::ImageView, vk::Sampler>> mTextures;
@@ -402,6 +417,9 @@ protected:
 
   // used to update AS
   vk::UniqueCommandBuffer mASUpdateCommandBuffer;
+  // signalled when the last mASUpdateCommandBuffer submission finished; resetting, re-recording
+  // and refilling its staging buffer wait on it
+  vk::UniqueFence mASUpdateFence;
   // records and submits submitPrevTLASSnapshot(); signalled when the last one finished
   vk::UniqueCommandBuffer mPrevTLASSnapshotCommandBuffer;
   vk::UniqueFence mPrevTLASSnapshotFence;

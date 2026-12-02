@@ -1134,17 +1134,8 @@ void Scene::recordPrevRowCopyLocked(void const *rows, vk::DeviceSize bytes) {
     throw std::runtime_error("recordPrevRowCopyLocked failed: no TLAS instance rows");
   }
   bytes = std::min(bytes, mLastTLASInstanceBuffer->getSize());
-  auto device = mContext->getDevice();
-  if (!mPrevTLASRowFence) {
-    mPrevTLASRowFence = device.createFenceUnique({vk::FenceCreateFlagBits::eSignaled});
-  }
-  // the previous copy is a few buffer copies that finished long ago; only its staging buffer is
-  // reused
-  if (device.waitForFences(mPrevTLASRowFence.get(), VK_TRUE, UINT64_MAX) != vk::Result::eSuccess) {
-    throw std::runtime_error("failed to wait for the previous TLAS row copy");
-  }
   // a topology change replaces mLastTLASInstanceBuffer with more rows; the staging buffer must
-  // grow with it, and only after the fence above proves the previous submission released it
+  // grow with it, and only once updateTLAS() waited for the submission that read the old one
   if (!mPrevTLASRowStagingBuffer || mPrevTLASRowStagingBuffer->getSize() < bytes) {
     mPrevTLASRowStagingBuffer =
         core::Buffer::Create(*mContext, bytes, vk::BufferUsageFlagBits::eTransferSrc,
@@ -1158,7 +1149,6 @@ void Scene::recordPrevRowCopyLocked(void const *rows, vk::DeviceSize bytes) {
   mASUpdateCommandBuffer->copyBuffer(mPrevTLASRowStagingBuffer->getVulkanBuffer(),
                                      mLastTLASInstanceBuffer->getVulkanBuffer(),
                                      vk::BufferCopy(0, 0, bytes));
-  mPrevRowCopyRecorded = true;
 }
 
 bool Scene::recordPrevTLASSnapshotLocked(vk::CommandBuffer commandBuffer) {
@@ -1177,10 +1167,11 @@ bool Scene::recordPrevTLASSnapshotLocked(vk::CommandBuffer commandBuffer) {
   }
 
   // the instance rows were written by the host (CPU transforms), by CUDA (external transforms),
-  // by the transfer that uploaded them or read by the refit, and the two snapshot buffers by the
-  // previous frame
+  // by the transfer that uploaded them, by the compute shader of the staged Viewer transport, or
+  // read by the refit, and the two snapshot buffers by the previous frame
   vk::MemoryBarrier toTransfer(vk::AccessFlagBits::eHostWrite | vk::AccessFlagBits::eMemoryWrite |
                                    vk::AccessFlagBits::eTransferWrite |
+                                   vk::AccessFlagBits::eShaderWrite |
                                    vk::AccessFlagBits::eShaderRead,
                                vk::AccessFlagBits::eTransferRead |
                                    vk::AccessFlagBits::eTransferWrite);
@@ -1206,10 +1197,12 @@ bool Scene::recordPrevTLASSnapshotLocked(vk::CommandBuffer commandBuffer) {
   commandBuffer.copyBuffer(mLastTLASInstanceBuffer->getVulkanBuffer(),
                            mPrevTLASInstanceBuffer->getVulkanBuffer(),
                            vk::BufferCopy(0, 0, size));
-  // the GPU-owned path rewrites the instance rows after the acceleration-structure update, so
-  // only it copies the current rows into Last here; the CPU path already wrote Last with the
-  // previous version's rows in updateTLAS(), in lockstep with the camera history
-  if (mTLAS->isInstanceBufferExternal()) {
+  // Last already holds the previous render version's rows when the last transform update wrote
+  // them from the host, in lockstep with the camera history. Every other writer put the current
+  // rows of this version into the instance buffer itself -- a compute shader such as the staged
+  // Viewer transport, or CUDA overwriting the rows of the direct one -- so the snapshot copies
+  // those rows into Last and the next frame reports the motion since this one.
+  if (!mTLASRowsHostWritten) {
     // the next copy overwrites what the one above just read
     commandBuffer.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
                                   vk::PipelineStageFlagBits::eTransfer, {}, betweenCopies, {},
@@ -1255,12 +1248,25 @@ void Scene::submitPrevTLASSnapshot() {
 }
 
 void Scene::updateTLAS(bool useDeviceTransforms) {
+  auto device = mContext->getDevice();
   if (!mASUpdateCommandBuffer) {
     mASUpdateCommandBuffer = getCommandPool().allocateCommandBuffer();
+    mASUpdateFence = device.createFenceUnique({vk::FenceCreateFlagBits::eSignaled});
+  }
+  // Resetting the command buffer, re-recording it, and refilling the previous-row staging buffer
+  // are only safe once the submission that read them has finished.
+  if (device.waitForFences(mASUpdateFence.get(), VK_TRUE, UINT64_MAX) != vk::Result::eSuccess) {
+    throw std::runtime_error("failed to wait for the previous acceleration structure update");
   }
   mASUpdateCommandBuffer->reset();
   mASUpdateCommandBuffer->begin({vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
   recordDynamicBLASUpdates(mASUpdateCommandBuffer.get());
+  // Last takes the previous version's rows only when this update wrote the instance rows from the
+  // host, which is true for a CPU-owned, non-external instance buffer alone. Device transforms
+  // refit from rows another writer fills, and an external buffer's rows are overwritten by CUDA
+  // after this submission; either way the render-step snapshot is what moves those rows into
+  // Last, after that writer ran.
+  mTLASRowsHostWritten = !useDeviceTransforms && !mTLAS->isInstanceBufferExternal();
   if (useDeviceTransforms) {
     mTLAS->recordUpdate(mASUpdateCommandBuffer.get());
   } else {
@@ -1291,12 +1297,9 @@ void Scene::updateTLAS(bool useDeviceTransforms) {
     // matrices. They go into Last, which the render-step snapshot rotates into Prev: the object
     // history then advances in the same step as the camera's, so a render after an idle
     // update_render() reports no motion and an object moved without a render still reports its
-    // displacement on the next one. The GPU-owned path cannot do this (CUDA rewrites the rows
-    // after this submission), so it keeps its snapshot in submitPrevTLASSnapshot().
-    if (mLastTLASInstanceBuffer && mPrevTLASInstanceBuffer) {
+    // displacement on the next one.
+    if (mTLASRowsHostWritten && mLastTLASInstanceBuffer && mPrevTLASInstanceBuffer) {
       auto rows = mTLAS->getInstances();
-      auto objects = getObjects();
-      auto pointObjects = getPointObjects();
       size_t index = 0;
       auto writeRow = [&](scene::Node const *node) {
         if (index >= rows.size()) {
@@ -1319,13 +1322,8 @@ void Scene::updateTLAS(bool useDeviceTransforms) {
     }
   }
   mASUpdateCommandBuffer->end();
-  if (mPrevRowCopyRecorded && mPrevTLASRowFence) {
-    mContext->getDevice().resetFences(mPrevTLASRowFence.get());
-    mContext->getQueue().submit(mASUpdateCommandBuffer.get(), mPrevTLASRowFence.get());
-    mPrevRowCopyRecorded = false;
-  } else {
-    mContext->getQueue().submit(mASUpdateCommandBuffer.get(), {});
-  }
+  device.resetFences(mASUpdateFence.get());
+  mContext->getQueue().submit(mASUpdateCommandBuffer.get(), mASUpdateFence.get());
 }
 
 bool Scene::recordBLASRefits(vk::CommandBuffer commandBuffer) {
@@ -1501,9 +1499,11 @@ void Scene::createRTStorageBuffers(StructDataLayout const &geometryInstanceBuffe
   size_t instanceRows = objects.size() + pointObjects.size();
   mPrevTLASInstanceBuffer = createInstanceRows(instanceRows);
   mLastTLASInstanceBuffer = createInstanceRows(instanceRows);
-  // fresh buffers: the next snapshot seeds them from the instance rows of its own version
+  // fresh buffers: the next snapshot seeds them from the instance rows of its own version, and
+  // no update has written rows into them yet
   mTLASSnapshotInitialized = false;
   mTLASSnapshotRenderVersion = 0;
+  mTLASRowsHostWritten = false;
 
   // build textures
   mTextures.clear();
