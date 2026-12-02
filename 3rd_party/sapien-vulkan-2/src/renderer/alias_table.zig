@@ -178,7 +178,7 @@ fn writeError(buffer: ?[*]u8, size: usize, message: []const u8) void {
 }
 
 // ---------------------------------------------------------------------------------------
-// tests: zig test src/sapien_renderer/alias_table.zig
+// tests: zig test 3rd_party/sapien-vulkan-2/src/renderer/alias_table.zig
 
 const test_allocator = std.testing.allocator;
 
