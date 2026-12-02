@@ -31,8 +31,18 @@ void main() {
   outPosition = inPosition;
   outSegmentation = inSeg;
   outColor = material.baseColor;
+  float texelAlpha = 1.0;
   if (material.baseColorTexture >= 0) {
-    outColor *= texture(textures[nonuniformEXT(material.baseColorTexture)],
-                        materialUV(material.textureTransforms[0], inUV));
+    vec4 texel = texture(textures[nonuniformEXT(material.baseColorTexture)],
+                         materialUV(material.textureTransforms[0], inUV));
+    outColor *= texel;
+    texelAlpha = texel.a;
   }
+  // this pack's only pass blends: alpha is the material's coverage (OPAQUE 1, MASK 0 or 1, BLEND
+  // its alpha), and a fragment that covers nothing must not write depth over what is behind it
+  float coverage = materialCoverage(material, texelAlpha);
+  if (coverage <= 0.0) {
+    discard;
+  }
+  outColor.a = coverage;
 }

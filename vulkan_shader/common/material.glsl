@@ -70,6 +70,14 @@ float materialCoverage(Material material, float texelAlpha) {
   return alpha;
 }
 
+// Coverage in a rasterization pass that can neither blend nor vary depth (the opaque G-buffer
+// pass and shadow maps): the usual alpha test. OPAQUE and MASK coverage is 0 or 1 already; BLEND
+// covers where its alpha reaches one half, so the opaque pass draws a surface where its shadow
+// map has it.
+bool materialCoversOpaquePass(Material material, float texelAlpha) {
+  return materialCoverage(material, texelAlpha) >= 0.5;
+}
+
 // normal-incidence reflectance of the dielectric base: OpenPBR's specular_weight times the
 // Fresnel reflectance of specular_ior against air
 float materialDielectricF0(float ior, float specularWeight) {
