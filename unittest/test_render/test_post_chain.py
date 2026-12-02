@@ -99,6 +99,80 @@ def linear_from_srgb(encoded: np.ndarray) -> np.ndarray:
     return np.where(encoded <= 0.04045, encoded / 12.92, ((encoded + 0.055) / 1.055) ** 2.4)
 
 
+# The tone mappers of common/tonemapping.glsl, applied to exposed linear radiance of shape
+# (..., 3). GLSL `mat3(...)` lists columns: `color * M` is `color @ COLUMNS.T` and `M * color` is
+# `color @ COLUMNS` for the arrays below, which hold the GLSL literals one column per row.
+_ACES_INPUT = np.array(
+    [[0.59719, 0.35458, 0.04823], [0.07600, 0.90834, 0.01566], [0.02840, 0.13383, 0.83777]]
+)
+_ACES_OUTPUT = np.array(
+    [[1.60475, -0.53108, -0.07367], [-0.10208, 1.10813, -0.00605], [-0.00327, -0.07276, 1.07602]]
+)
+_AGX = np.array(
+    [
+        [0.842479062253094, 0.0423282422610123, 0.0423756549057051],
+        [0.0784335999999992, 0.878468636469772, 0.0784336],
+        [0.0792237451477643, 0.0791661274605434, 0.879142973793104],
+    ]
+)
+_AGX_INVERSE = np.array(
+    [
+        [1.19687900512017, -0.0528968517574562, -0.0529716355144438],
+        [-0.0980208811401368, 1.15190312990417, -0.0980434501171241],
+        [-0.0990297440797205, -0.0989611768448433, 1.15107367264116],
+    ]
+)
+
+
+def aces_srgb(color: np.ndarray) -> np.ndarray:
+    """Tone mapper 2: the ACES fit between its input and output matrices, then sRGB."""
+    color = np.maximum(color, 0.0) @ _ACES_INPUT.T
+    color = (color * (color + 0.0245786) - 0.000090537) / (
+        color * (0.983729 * color + 0.4329510) + 0.238081
+    )
+    return srgb(np.clip(color @ _ACES_OUTPUT.T, 0.0, 1.0))
+
+
+def pbr_neutral_srgb(color: np.ndarray) -> np.ndarray:
+    """Tone mapper 3: Khronos PBR Neutral, then sRGB."""
+    start, desaturation = 0.76, 0.15
+    x = color.min(axis=-1, keepdims=True)
+    color = color - np.where(x < 0.08, x - 6.25 * x * x, 0.04)
+    peak = color.max(axis=-1, keepdims=True)
+    d = 1.0 - start
+    # only pixels at or above the compression start use this branch, where peak > 0
+    safe_peak = np.maximum(peak, start)
+    new_peak = 1.0 - d * d / (safe_peak + d - start)
+    g = 1.0 - 1.0 / (desaturation * (safe_peak - new_peak) + 1.0)
+    compressed = color * (new_peak / safe_peak) * (1.0 - g) + new_peak * g
+    return srgb(np.where(peak < start, color, compressed))
+
+
+def agx(color: np.ndarray) -> np.ndarray:
+    """Tone mapper 4: AgX with its default contrast curve (display-encoded, no sRGB step)."""
+    min_ev, max_ev = -12.47393, 4.026069
+    color = np.maximum(color, 0.0) @ _AGX
+    color = (np.clip(np.log2(np.maximum(color, 1e-10)), min_ev, max_ev) - min_ev) / (
+        max_ev - min_ev
+    )
+    x2 = color * color
+    x4 = x2 * x2
+    color = (15.5 * x4 * x2 - 40.14 * x4 * color + 31.96 * x4 - 6.868 * x2 * color
+             + 0.4298 * x2 + 0.1191 * color - 0.00232)
+    return np.clip(color @ _AGX_INVERSE, 0.0, 1.0)
+
+
+def filmic_srgb(color: np.ndarray) -> np.ndarray:
+    """Tone mapper 5: Hable's filmic curve (exposure bias 2, white point 11.2), then sRGB."""
+
+    def partial(x: np.ndarray) -> np.ndarray:
+        a, b, c, d, e, f = 0.15, 0.50, 0.10, 0.20, 0.02, 0.30
+        return (x * (a * x + c * b) + d * e) / (x * (a * x + b) + d * f) - e / f
+
+    curve = partial(2.0 * np.maximum(color, 0.0)) / partial(np.array(11.2))
+    return srgb(np.clip(curve, 0.0, 1.0))
+
+
 # Bradford XYZ -> LMS and linear Rec.709 (D65) -> XYZ, the pair color_grade.comp composes.
 _BRADFORD = np.array(
     [
@@ -365,8 +439,10 @@ class PostChain(unittest.TestCase):
             self.render(pack)
 
     def test_new_tone_mappers_and_presets(self) -> None:
-        """PBR Neutral (3), AgX (4) and Filmic (5) produce distinct bounded outputs in [0, 1],
-        and rt exposes preview and production presets."""
+        """Every tone mapper's `Color` is its curve (common/tonemapping.glsl) applied to the
+        exposed `HdrColor` of the same capture, and rt exposes preview and production presets.
+        Comparing captures of different frames could not tell a mapper that fell through to
+        another one: each rt frame draws a new random sequence."""
         cfg = sapien.render.RenderConfig("rt", preset="preview")
         self.assertEqual(cfg["spp"], 4)
         self.assertEqual(cfg["maxDepth"], 4)
@@ -375,12 +451,19 @@ class PostChain(unittest.TestCase):
         self.assertEqual(prod["maxDepth"], 12)
         self.assertEqual(prod["clampIndirect"], 10.0)
 
+        exposure = 2.5
+        references = {
+            1: srgb,
+            2: aces_srgb,
+            3: pbr_neutral_srgb,
+            4: agx,
+            5: filmic_srgb,
+        }
         # Keep one scene/camera and switch toneMapper at runtime (avoids extra Vulkan instances)
         rt_cfg = sapien.render.RenderConfig("rt")
         rt_cfg["spp"] = 1
-        rt_cfg["exposure"] = 2.5
+        rt_cfg["exposure"] = exposure
         rt_cfg.denoiser = "none"
-        outputs = {}
         with sapien.Scene() as scene:
             scene.set_ambient_light([0.2, 0.2, 0.2])
             scene.add_point_light([-2.0, 1.0, 2.0], [8.0, 8.0, 8.0])
@@ -393,17 +476,23 @@ class PostChain(unittest.TestCase):
             cam = scene.add_camera("camera", SIZE, SIZE, 1.0, 0.1, 20.0, render_config=rt_cfg)
             cam.entity.pose = sapien.Pose([-3.0, 0.0, 0.0])
             scene.update_render()
-            for tm in (1, 2, 3, 4, 5):
+            for tm, curve in references.items():
                 cam.set_property("toneMapper", tm)
                 cam.take_picture()
-                color = cam.get_picture("Color")[..., :3].copy()
-                self.assertTrue(np.all(np.isfinite(color)))
-                self.assertGreaterEqual(float(color.min()), 0.0)
-                self.assertLessEqual(float(color.max()), 1.0)
-                outputs[tm] = color
+                color = cam.get_picture("Color")[..., :3].astype(np.float64)
+                hdr = cam.get_picture("HdrColor")[..., :3].astype(np.float64)
+                exposed = np.maximum(hdr, 0.0) * exposure
+                # the scene must span the curves' shoulders, where they differ most
+                self.assertGreater(float(exposed.max()), 1.0)
+                np.testing.assert_allclose(
+                    color, curve(exposed), atol=2e-3, err_msg=f"toneMapper {tm}"
+                )
+        # the curves differ on this image by far more than the tolerance above, so no mapper can
+        # stand in for another
         for tm in (3, 4, 5):
-            self.assertGreater(float(np.abs(outputs[tm] - outputs[1]).max()), 0.02)
-            self.assertGreater(float(np.abs(outputs[tm] - outputs[2]).max()), 0.01)
+            for other in (1, 2):
+                difference = np.abs(references[tm](exposed) - references[other](exposed)).max()
+                self.assertGreater(float(difference), 0.01, f"toneMapper {tm} vs {other}")
 
     def test_bloom_adds_halo_around_bright_emitter(self) -> None:
         with sapien.Scene() as scene:

@@ -134,12 +134,15 @@ class TestRasterShadows(unittest.TestCase):
             )
             # Low plate at z=0.06 casts shadow around x = 0.0, y = -0.5;
             # High plate at z=1.40 casts shadow around x = 0.0, y = +0.5.
+            # Both shadows' +x edges fall at x ~= 0.26, beyond the low plate's own +x edge
+            # (0.215), so both cameras see that edge's lit side.
             low_box = add_box(scene, [0.25, 0.25, 0.02], sapien.Pose([-0.035, -0.5, 0.06]))
             high_box = add_box(scene, [0.25, 0.25, 0.02], sapien.Pose([-0.81, 0.5, 1.40]))
             occluder_ids = {low_box.per_scene_id, high_box.per_scene_id}
 
             cfg = make_default_config("default")
-            # Two overhead cameras centered on the low and high shadow patches
+            # Two overhead cameras centered on the low and high shadow patches; image rows run
+            # toward +x as the row index decreases
             low_cam = scene.add_camera("low", 128, 128, 0.8, 0.1, 20.0, render_config=cfg)
             low_cam.entity.pose = sapien.Pose(
                 [0.0, -0.5, 1.6], [0.7071068, 0.0, 0.7071068, 0.0]
@@ -149,15 +152,31 @@ class TestRasterShadows(unittest.TestCase):
                 [0.0, 0.5, 1.6], [0.7071068, 0.0, 0.7071068, 0.0]
             )
 
-            def penumbra_pixels(cam: sapien.render.RenderCameraComponent) -> int:
+            def floor_luminance(cam: sapien.render.RenderCameraComponent):
                 lum = cam.get_picture("Lighting")[..., :3].mean(axis=-1)
                 seg = cam.get_picture("Segmentation")[..., 1]
                 floor_mask = ~np.isin(seg, list(occluder_ids))
-                floor_lum = lum[floor_mask]
-                lit = float(np.percentile(floor_lum, 95))
+                lit = float(np.percentile(lum[floor_mask], 95))
                 self.assertGreater(lit, 0.3)
-                norm = floor_lum / lit
-                return int(((norm > 0.15) & (norm < 0.85)).sum())
+                return lum / lit, floor_mask
+
+            def penumbra_pixels(cam: sapien.render.RenderCameraComponent) -> int:
+                norm, floor_mask = floor_luminance(cam)
+                floor = norm[floor_mask]
+                return int(((floor > 0.15) & (floor < 0.85)).sum())
+
+            def outer_penumbra_rows(cam: sapien.render.RenderCameraComponent) -> int:
+                """Rows from the half-lit point of the shadow's +x edge out to 85% lit, along the
+                image centre columns: the outer half of that edge's penumbra, which neither
+                plate hides from its camera."""
+                norm, floor_mask = floor_luminance(cam)
+                columns = slice(56, 72)  # inside both shadows' y extent
+                rows = [r for r in range(63, -1, -1) if floor_mask[r, columns].all()]
+                profile = {r: float(norm[r, columns].mean()) for r in rows}
+                self.assertLess(profile[rows[0]], 0.2, "the profile must start in the shadow")
+                half = next(r for r in rows if profile[r] >= 0.5)
+                lit = next(r for r in rows if r <= half and profile[r] >= 0.85)
+                return half - lit
 
             # Hard shadow baseline (softness = 0)
             light.softness = 0.0
@@ -172,7 +191,6 @@ class TestRasterShadows(unittest.TestCase):
             scene.update_render()
             low_cam.take_picture()
             high_cam.take_picture()
-            soft_low = penumbra_pixels(low_cam)
             soft_high = penumbra_pixels(high_cam)
 
             self.assertGreater(
@@ -181,10 +199,15 @@ class TestRasterShadows(unittest.TestCase):
                 f"PCSS softness=0.10 should widen high-occluder penumbra "
                 f"(hard={hard_high}, soft={soft_high})",
             )
+            # The same edge of both shadows: a constant-width (non contact-hardening) penumbra
+            # makes these equal; PCSS scales them with the occluder's height, 0.06 m vs 1.4 m.
+            low_edge = outer_penumbra_rows(low_cam)
+            high_edge = outer_penumbra_rows(high_cam)
+            self.assertGreaterEqual(high_edge, 5, f"high-occluder edge rows={high_edge}")
             self.assertGreater(
-                soft_high,
-                soft_low * 1.8,
-                f"PCSS must harden near contact (soft_low={soft_low}, soft_high={soft_high})",
+                high_edge,
+                3 * low_edge + 2,
+                f"PCSS must harden near contact (low edge={low_edge}, high edge={high_edge})",
             )
 
     def test_sloped_receiver_has_no_shadow_acne(self) -> None:
@@ -192,10 +215,12 @@ class TestRasterShadows(unittest.TestCase):
         under directional (hard and soft), spot, and point lights."""
         with sapien.Scene() as scene:
             scene.set_ambient_light([0.0, 0.0, 0.0])
-            # Large tilted plane: normal tilted 60 deg from +Z toward +X
+            # Large tilted plane: normal tilted 60 deg from +Z toward +X. Shadow maps cull front
+            # faces, so they hold the plane's back face: the plane is 4 mm thick so that, without
+            # the receiver slope bias, the depth error across the filter footprint exceeds it.
             angle = np.deg2rad(60.0)
             q = [float(np.cos(angle / 2)), 0.0, float(np.sin(angle / 2)), 0.0]
-            add_box(scene, [2.0, 2.0, 0.05], sapien.Pose([0.0, 0.0, 0.0], q))
+            add_box(scene, [2.0, 2.0, 0.002], sapien.Pose([0.0, 0.0, 0.0], q))
 
             dir_light = scene.add_directional_light(
                 [0.0, 0.0, -1.0],
@@ -595,11 +620,14 @@ class TestRasterShadows(unittest.TestCase):
         wide spotlight must show no self-shadowing acne under PCF or PCSS."""
         with sapien.Scene() as scene:
             scene.set_ambient_light([0.0, 0.0, 0.0])
-            scene.add_ground(
-                0.0,
-                render_material=sapien.render.RenderMaterial(
-                    base_color=[1, 1, 1, 1], specular_weight=0.0, roughness=1.0
-                ),
+            # A 2 mm thin floor, not add_ground: the one-sided ground faces the light, so the
+            # front-face-culled shadow maps would hold nothing and any bias would pass. The box's
+            # back face lands just behind the receiver, where only a correct bias keeps it lit.
+            add_box(
+                scene,
+                [3.0, 3.0, 0.001],
+                sapien.Pose([0.0, 0.0, -0.001]),
+                color=(1.0, 1.0, 1.0, 1.0),
             )
             pt_light = scene.add_point_light(
                 [-1.5, 0.0, 1.0],
