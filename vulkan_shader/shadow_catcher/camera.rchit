@@ -363,6 +363,8 @@ void main() {
     ray.albedo = baseColor;
     ray.segmentation = obj.segmentation;
     ray.radiance = vec3(0.0);
+    // the ray goes straight on through the uncovered part: this is not a scattering vertex
+    ray.scattered = 0;
     return;
   }
 
@@ -417,6 +419,9 @@ void main() {
   ray.segmentation = obj.segmentation;
   ray.scattered = 1;
 
+  // The catcher catches shadows at the path's first scattering vertex. Pass-throughs of the
+  // uncovered part of a surface do not advance `ray.depth`, so the catcher behind a see-through
+  // plate still arrives at depth 0.
   if (obj.segmentation.x == 1 && inDepth == 0) {
     if (validSample && maxVec3(attenuation) > 0.0) {
       vec3 env = envmap != 0
@@ -431,15 +436,16 @@ void main() {
                              (radianceNoShadow.x + radianceNoShadow.y + radianceNoShadow.z + 1e-6);
     ray.radiance = vec3(0.0);
     ray.alpha = clamp(shadowness, 0.0, 1.0);
-    ray.depth = maxDepth + 1;
+    // the catcher reports the shadow measure itself: the path ends at its first scattering vertex
+    ray.attenuation = vec3(0.0);
   } else if (!validSample || maxVec3(attenuation) <= 0.0) {
     ray.attenuation = vec3(0.0);
-    ray.depth = maxDepth + 1;
   } else if (uint(inDepth) >= maxDepth) {
+    // the last scattering vertex: the environment its BSDF sample finds is the path's last
+    // contribution, and the scattering count stops the loop after this hit
     vec3 env = envmap != 0
                    ? clamp(texture(samplerEnvironment, L.xzy).rgb, vec3(0.0), vec3(100.0))
                    : ambientLight;
     ray.radiance += attenuation * env * traceShadow(worldPosition, L, 1e4, 0x01u) * absorbed;
-    ray.depth = maxDepth + 1;
   }
 }

@@ -118,8 +118,24 @@ void main() {
 
     vec3 attenuation = vec3(1.0);
     bool geomRecorded = false;
-    for (ray.depth = 0; ray.depth <= maxDepth; ++ray.depth) {
-      int prevScattered = ray.scattered;
+    // Scattering events on this path. A pass-through of the uncovered part of a surface neither
+    // scatters nor advances the count, so maxDepth bounds scattering, as in the `rt` pack.
+    int scatters = 0;
+    // Keep a separate finite guard for a path that never scatters (e.g. a long stack of sheets).
+    int passThroughCount = 0;
+    const int maxPassThroughCount = 1024;
+    for (;;) {
+      if (scatters > maxDepth || passThroughCount > maxPassThroughCount) {
+        if (!geomRecorded) {
+          recordGeometricAovs(i, false);
+          geomRecorded = true;
+        }
+        break;
+      }
+      ray.depth = uint(scatters);
+      // both are per-trace: a miss leaves them clear, the closest hit shaders set them
+      ray.scattered = 0;
+      ray.hit = 0;
       traceRayEXT(tlas,
                   rayFlags,
                   0x01,
@@ -132,20 +148,28 @@ void main() {
                   tMax,
                   0);
 
+      // A hit that did not scatter is the ray going straight through the uncovered part of a
+      // surface: the closest hit shaders leave `scattered` clear for it
       bool hit = ray.hit != 0;
-      bool passThrough = hit && (ray.scattered == prevScattered);
+      bool passThrough = hit && ray.scattered == 0;
 
       radiance += ray.radiance * attenuation;
       attenuation *= ray.attenuation;
 
-      if (!geomRecorded && (!passThrough || ray.depth >= maxDepth)) {
-        bool finalHit = hit && !passThrough;
-        float a = finalHit ? ray.alpha : 0.0;
+      if (!geomRecorded && !passThrough) {
+        // Wait past uncovered pass-through surfaces so alpha and the geometric AOVs describe
+        // the first visible surface (or the sky behind a fully open cutout)
+        float a = hit ? ray.alpha : 0.0;
         effectiveSpp += a;
         alpha += a;
         geomRecorded = true;
-        recordGeometricAovs(i, finalHit);
+        recordGeometricAovs(i, hit);
       }
+
+      if (passThrough) {
+        ++passThroughCount;
+      }
+      scatters += ray.scattered;
 
       if (any(isnan(attenuation)) || any(isinf(attenuation)) ||
           max(max(attenuation.x, attenuation.y), attenuation.z) <= 1e-6) {
@@ -161,7 +185,7 @@ void main() {
 
       // Russian roulette never terminates a pass-through bounce: the ray has not reached a
       // visible surface yet, so the geometric AOVs and alpha would lose this sample
-      if (russianRoulette != 0 && ray.depth >= russianRouletteMinBounces && !passThrough) {
+      if (russianRoulette != 0 && scatters >= russianRouletteMinBounces && !passThrough) {
         float continuationProbability =
             clamp(max(max(attenuation.x, attenuation.y), attenuation.z), 0.05, 0.95);
         if (rnd(ray.seed) > continuationProbability) {

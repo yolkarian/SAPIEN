@@ -401,18 +401,128 @@ class TestShadowCatcher(unittest.TestCase):
         self.assertGreater(float(centre[0]), 0.2)
         self.assertGreater(float(centre[0]), 3.0 * float(centre[1]))
 
+    def test_catcher_behind_a_fully_uncovered_plate_still_catches(self) -> None:
+        """A BLEND plate with zero base-colour alpha lets every camera ray through. The ground
+        behind it is still the path's first scattering vertex, so it must report the catcher's
+        shadow measure, not a lit opaque floor with alpha 1."""
+        with sapien.Scene() as scene:
+            scene.set_ambient_light([0.4, 0.4, 0.4])
+            ground = scene.add_ground(0.0)  # the first render shape, id 1, is the catcher
+            plate = sapien.render.RenderMaterial(base_color=[0.0, 0.0, 0.0, 0.0])
+            plate.alpha_mode = "blend"
+            builder = scene.create_actor_builder()
+            builder.add_box_visual(half_size=[1.0, 1.0, 0.02], material=plate)
+            builder.build_kinematic().set_pose(sapien.Pose([0.0, 0.0, 0.6]))
+            config = sapien.render.RenderConfig("shadow_catcher")
+            config["spp"] = 4
+            config.denoiser = "none"
+            camera = scene.add_camera("camera", SIZE, SIZE, 1.0, 0.1, 20.0, render_config=config)
+            camera.entity.pose = sapien.Pose([0.0, 0.0, 3.0], [0.7071068, 0.0, 0.7071068, 0.0])
+            scene.update_render()
+            camera.take_picture()
+            hdr = camera.get_picture("HdrColor")
+            segmentation = camera.get_picture("Segmentation")
+            # read while the scene is open: a closed scene's entities report id 0
+            ground_id = ground.per_scene_id
+        ground_mask = segmentation[..., 1] == ground_id
+        # the plate is a pass-through, so the ground behind it is the geometry of the AOVs
+        self.assertGreater(int(ground_mask.sum()), 0.5 * SIZE * SIZE)
+        self.assertTrue(bool(ground_mask[SIZE // 2, SIZE // 2]))
+        # A catcher pixel is the shadow measure alone: no colour of its own, and (with nothing
+        # occluding the ambient light) no shadow either. An ordinary lit floor reports its own
+        # colour and alpha 1 instead.
+        self.assertLess(float(np.abs(hdr[..., :3][ground_mask]).max()), 0.01)
+        self.assertLess(float(hdr[..., 3][ground_mask].max()), 0.1)
+
+    def test_transparent_pass_through_does_not_consume_max_depth(self) -> None:
+        """A two-sided fully uncovered box must not hide a wall behind it just because the
+        camera path has to cross two surfaces before reaching the wall."""
+        with sapien.Scene() as scene:
+            scene.set_ambient_light([0.2] * 3)
+            wall = scene.create_actor_builder()
+            wall.add_box_visual(half_size=[0.05, 2, 2], material=[0.8, 0.8, 0.8, 1])
+            wall_actor = wall.build_kinematic()
+            wall_actor.set_pose(sapien.Pose([2, 0, 0]))
+            wall_id = wall_actor.per_scene_id
+            transparent = sapien.render.RenderMaterial(base_color=[1, 1, 1, 0])
+            transparent.alpha_mode = "blend"
+            transparent.two_sided = True
+            sheet = scene.create_actor_builder()
+            sheet.add_box_visual(half_size=[0.4] * 3, material=transparent)
+            sheet.build_kinematic()
+            config = sapien.render.RenderConfig("shadow_catcher")
+            config["spp"] = 1
+            config["maxDepth"] = 1
+            config.denoiser = "none"
+            camera = scene.add_camera("camera", SIZE, SIZE, 1, 0.1, 20, render_config=config)
+            camera.entity.pose = sapien.Pose([-3, 0, 0])
+            scene.update_render()
+            camera.take_picture()
+            segmentation = camera.get_picture("Segmentation")
+        self.assertEqual(int(segmentation[SIZE // 2, SIZE // 2, 1]), wall_id)
+
+    def test_russian_roulette_terminates_paths_after_the_first_scatter(self) -> None:
+        """Pass-through used to be detected by comparing `ray.scattered` with its value before
+        the trace. That value is sticky, so every hit after the first scatter counted as a
+        pass-through and Russian roulette never ran. The camera sits inside a closed, dimly
+        emissive box, so a path of eight bounces collects 1 + 0.2 + 0.04 + ... and terminating it
+        after the second scatter is visible in nearly every pixel."""
+
+        def image(roulette: bool) -> np.ndarray:
+            with sapien.Scene() as scene:
+                # the catcher (id 1) is out of sight: the walls must shade as ordinary surfaces
+                scene.add_ground(-4.0)
+                scene.set_ambient_light([0.0, 0.0, 0.0])
+                material = sapien.render.RenderMaterial(
+                    base_color=[0.2, 0.2, 0.2, 1.0],
+                    emission=[1.0, 1.0, 1.0, 1.0],
+                    specular_weight=0.0,
+                    roughness=1.0,
+                )
+                material.two_sided = True  # the camera looks at the box's inner faces
+                builder = scene.create_actor_builder()
+                builder.add_box_visual(half_size=[3.0, 3.0, 3.0], material=material)
+                builder.build_kinematic()
+                config = sapien.render.RenderConfig("shadow_catcher")
+                config["spp"] = 1
+                config["maxDepth"] = 8
+                config["russianRoulette"] = roulette
+                config["russianRouletteMinBounces"] = 2
+                config.denoiser = "none"
+                camera = scene.add_camera(
+                    "camera", SIZE, SIZE, 1.0, 0.1, 20.0, render_config=config
+                )
+                scene.update_render()
+                camera.take_picture()
+                return camera.get_picture("HdrColor").copy()
+
+        reference = image(False)
+        # a fresh camera starts from the same seed: a fixed config must reproduce its noise
+        np.testing.assert_allclose(image(False), reference, atol=1e-6)
+        roulette = image(True)
+        self.assertTrue(np.all(np.isfinite(roulette)))
+        changed = float((np.abs(roulette - reference) > 1e-3).mean())
+        self.assertGreater(changed, 0.1)
+
     def test_shadow_catcher_point_radius_and_glass_tir_render_finite(self) -> None:
         """Shadow catcher must stay finite under point/spot light radius and glass grazing/TIR
-        paths, and cast visible shadows onto the catcher."""
+        paths, and report a shadow on its own pixels. A fully uncovered pane in front of the
+        whole view makes every ground pixel a pass-through away from the camera, so its shadow
+        measure is the catcher's, not an opaque lit floor's."""
         with sapien.Scene() as scene:
             scene.set_ambient_light([0.2, 0.2, 0.2])
-            scene.add_ground(0.0)
+            ground = scene.add_ground(0.0)  # the first render shape, id 1, is the catcher
             pt = scene.add_point_light([-1.0, 0.0, 2.0], [10.0, 10.0, 10.0])
             pt.radius = 0.15
             spot = scene.add_spot_light(
-                [0.0, -1.5, 2.0], [0.0, 1.5, -2.0], inner_fov=0.6, outer_fov=1.0, color=[8.0, 8.0, 8.0]
+                [0.0, -1.5, 2.0], [0.0, 1.5, -2.0], inner_fov=0.6, outer_fov=1.0,
+                color=[8.0, 8.0, 8.0],
             )
             spot.radius = 0.15
+            # straight down and far stronger than the other lights: the plate hovering above the
+            # camera (out of its view) casts a sharp, deep shadow on ground the camera sees
+            # directly, in front of the glass
+            scene.add_directional_light([0.0, 0.0, -1.0], [30.0, 30.0, 30.0])
             builder = scene.create_actor_builder()
             builder.add_box_visual(
                 half_size=[0.35, 0.35, 0.35],
@@ -421,16 +531,46 @@ class TestShadowCatcher(unittest.TestCase):
                 ),
             )
             builder.build_kinematic().set_pose(sapien.Pose([0.0, 0.0, 0.35]))
+            builder = scene.create_actor_builder()
+            builder.add_box_visual(half_size=[0.3, 0.3, 0.02])
+            builder.build_kinematic().set_pose(sapien.Pose([-1.0, 0.0, 1.4]))
+            pane = sapien.render.RenderMaterial(base_color=[1.0, 1.0, 1.0, 0.0])
+            pane.alpha_mode = "blend"
+            builder = scene.create_actor_builder()
+            builder.add_box_visual(half_size=[0.02, 3.0, 3.0], material=pane)
+            builder.build_kinematic().set_pose(sapien.Pose([-1.4, 0.0, 0.5]))
             config = sapien.render.RenderConfig("shadow_catcher")
             config["spp"] = 8
+            config["maxDepth"] = 4
+            config["russianRoulette"] = False
             config.denoiser = "none"
             camera = scene.add_camera("camera", SIZE, SIZE, 0.8, 0.1, 20.0, render_config=config)
             camera.entity.pose = sapien.Pose([-2.2, 0.0, 1.2], [0.96, 0.0, 0.28, 0.0])
             scene.update_render()
             camera.take_picture()
             hdr = camera.get_picture("HdrColor")
-            self.assertTrue(np.all(np.isfinite(hdr)))
-            self.assertGreater(float(hdr[..., 3].max()), 0.5)
+            segmentation = camera.get_picture("Segmentation")
+            # read while the scene is open: a closed scene's entities report id 0
+            ground_id = ground.per_scene_id
+        self.assertTrue(np.all(np.isfinite(hdr)))
+        # the shadow claim is about catcher pixels: the glass is a hit of its own, so alpha
+        # anywhere in the image says nothing about a shadow on the ground
+        catcher = segmentation[..., 1] == ground_id
+        self.assertGreater(int(catcher.sum()), 0.2 * SIZE * SIZE)
+        # Segmentation is one sample's, while a pixel on the glass's silhouette averages samples
+        # that hit the glass and carry its colour: judge the catcher's interior pixels only
+        interior = catcher.copy()
+        interior[1:] &= catcher[:-1]
+        interior[:-1] &= catcher[1:]
+        interior[:, 1:] &= catcher[:, :-1]
+        interior[:, :-1] &= catcher[:, 1:]
+        alpha = hdr[..., 3][interior]
+        # catcher pixels carry no colour of their own, and some lie in the plate's shadow while
+        # others do not: an all-zero or all-one alpha channel shows no shadow, and a lit floor
+        # would carry a colour
+        self.assertLess(float(np.abs(hdr[..., :3][interior]).max()), 0.01)
+        self.assertGreater(float(alpha.max()), 0.5)
+        self.assertLess(float(alpha.min()), 0.2)
 
 
 class TestGltfMaterialImport(unittest.TestCase):
