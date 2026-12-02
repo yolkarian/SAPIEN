@@ -261,6 +261,10 @@ private:
   int mCameraCount{0};
   bool mRequiresPrimaryPoseSource{false};
   CudaArray mCudaCameraDataBuffer;
+  // true until the first update_render() after gpu_init() ran the camera pose kernels: their prev
+  // view slots are then seeded with the view they write, so the first rendered frame reports no
+  // camera motion whatever pose gpu_init() snapshotted
+  bool mSeedCameraPrevView{false};
 
   CUstream_st *mCudaStream{nullptr};
 

@@ -449,10 +449,21 @@ void BatchedCamera::internalGpuInit() {
   for (auto &cam : mCameras) {
     mUploadedStateVersions.push_back(cam->getCameraStateVersion());
   }
-  // The snapshot above wrote prev from the node's creation-time history, which the first
-  // updateModelMatrices() replaces with the pose it computed. Cameras whose matrices come from
-  // the CPU upload once more at the next update_render(), so their first rendered frame is at
-  // rest; the pose kernels roll their own prev at every frame.
+  // No frame has rendered the gpu_init() snapshot, so it must never be a frame's predecessor. The
+  // first matrix update after this takes the pose it computes as this node's previous pose too, so
+  // the settle upload at the next update_render() (internalUploadDirtyCameraState) writes
+  // prev = view even for a camera that moved since gpu_init(). Cameras without prev slots (raster
+  // buffers, batched rows) have no history, and GPU-posed cameras have no CPU-uploaded view: the
+  // pose kernel seeds those on its first run after gpu_init() and rolls prev from then on.
+  for (auto &cam : mCameras) {
+    bool gpuDriven =
+        cam->getGpuBatchedPoseIndex() >= 0 || cam->getPoseMode() == CameraPoseMode::eCuda;
+    if (!gpuDriven && internalGetCameraPrevViewOffsets(*cam).first >= 0) {
+      cam->getInternalCamera().initializeWorldModelMatrixOnNextUpdate();
+    }
+  }
+  // Cameras whose matrices come from the CPU upload once more at the next update_render(), so
+  // their first rendered frame is at rest.
   mPendingMotionSettle.clear();
   for (auto &cam : mCameras) {
     mPendingMotionSettle.push_back(cam->getPoseMode() != CameraPoseMode::eCuda &&
@@ -1551,6 +1562,10 @@ void BatchedRenderSystem::gpuInit() {
     mLightStateVersions.push_back(std::move(versions));
   }
 
+  // No frame has rendered yet: whatever the camera buffers hold now (the gpu_init() snapshots)
+  // is not a previous frame, so the first pose kernel run seeds both view slots instead of
+  // rolling them.
+  mSeedCameraPrevView = true;
   mGpuInitialized = true;
 }
 
@@ -1666,6 +1681,7 @@ void BatchedRenderSystem::update() {
   checkCudaErrors(cudaWaitExternalSemaphoresAsync(&mCudaSem, &waitParams, 1, mCudaStream));
 
   SAPIEN_PROFILE_BLOCK_BEGIN("render object and camera transform update");
+  int const seedCameraPrevView = mSeedCameraPrevView ? 1 : 0;
   if (mShapeCount > 0) {
     update_object_transforms(
         (float **)mCudaSceneTransformRefBuffer.ptr, (float **)mCudaRTInstanceRefBuffer.ptr,
@@ -1676,7 +1692,7 @@ void BatchedRenderSystem::update() {
   if (mCameraCount > 0) {
     update_camera_transforms((CameraData *)mCudaCameraDataBuffer.ptr,
                              (float *)mCudaPoseHandle.ptr, mCudaPoseHandle.shape.at(1),
-                             mCameraCount, mCudaStream);
+                             mCameraCount, seedCameraPrevView, mCudaStream);
   }
 
   // cuda-mode cameras read their group-owned world-pose rows
@@ -1684,9 +1700,12 @@ void BatchedRenderSystem::update() {
     if (int rowCameraCount = batch->getCudaRowCameraCount()) {
       update_camera_transforms((CameraData *)batch->getCudaRowCameraDataPtr(),
                                (float *)batch->getCudaRowPosePtr(), 7, rowCameraCount,
-                               mCudaStream);
+                               seedCameraPrevView, mCudaStream);
     }
   }
+  // after the first update no buffer holds an unrendered snapshot any more: later kernels roll
+  // the view written by the previous frame
+  mSeedCameraPrevView = false;
   SAPIEN_PROFILE_BLOCK_END;
 #endif
 
@@ -1756,7 +1775,9 @@ void BatchedRenderSystem::refreshAndUploadCpuState() {
     }
   }
 
-  std::unordered_set<BatchedCamera *> uploadedBatchRTRenderers;
+  // Every changed environment's ambient must be in place before any rt_batch renderer uploads:
+  // one batched renderer serves every environment of the group and reads the ambient of all
+  // render scenes in one upload, so a later scene refreshed after it would keep its old ambient.
   for (uint32_t i : dirtyLightScenes) {
     auto const &selection = mRenderSceneSystems[i];
     auto const &renderScene = mRenderScenes[i];
@@ -1770,7 +1791,11 @@ void BatchedRenderSystem::refreshAndUploadCpuState() {
       auto current = renderScene->getAmbientLight();
       renderScene->setAmbientLight({base.r, base.g, base.b, current.a});
     }
+  }
 
+  std::unordered_set<BatchedCamera *> uploadedBatchRTRenderers;
+  for (uint32_t i : dirtyLightScenes) {
+    auto const &renderScene = mRenderScenes[i];
     for (auto const &batch : mCameraBatches) {
       if (batch->mBatchRenderer) {
         bool usesScene = false;
@@ -1794,6 +1819,7 @@ void BatchedRenderSystem::refreshAndUploadCpuState() {
     }
 
     auto &versions = mLightStateVersions.at(i);
+    auto const &selection = mRenderSceneSystems[i];
     for (uint32_t j = 0; j < selection.size(); ++j) {
       versions[j] = selection[j]->getLightStateVersion();
     }

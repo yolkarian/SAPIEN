@@ -6,7 +6,9 @@ rasterization on geometry, exact environment isolation, GPU-sourced poses, live 
 material edits, hard shadows, picture formats, misuse errors and point clouds.
 """
 
+import tempfile
 import unittest
+from pathlib import Path
 from typing import List, Sequence, Tuple
 
 import numpy as np
@@ -180,6 +182,52 @@ class TestBatchEnvironments(unittest.TestCase):
             scene.close()
 
         np.testing.assert_allclose(albedo[0], albedo[1], atol=1e-5)
+
+    def test_ambient_changed_after_init_reaches_every_environment(self) -> None:
+        """Two output scenes, each the base scene plus a shared one, so both resolve to a scene
+        group of several systems. One batched renderer serves every environment: an upload
+        between the per-scene ambient refreshes would leave the later environments stale."""
+        def base_scene(ambient: float) -> "sapien.Scene":
+            scene = make_scene(ambient=ambient)
+            add_box(scene, sapien.Pose([0.0, 0.0, 0.0]), [1.0, 1.0, 1.0], half_size=0.5)
+            return scene
+
+        shared_render = sapien.render.RenderSystem()
+        shared_render.batched_render_shared = True
+        shared_scene = sapien.Scene([sapien.physx.PhysxCpuSystem(), shared_render])
+
+        first, second = base_scene(0.5), base_scene(0.5)
+        cameras = [scene.add_camera("camera", SIZE, SIZE, 1.0, 0.05, 20.0,
+                                    render_config=sapien.render.RenderConfig("rt_batch"))
+                   for scene in (first, second)]
+        for camera in cameras:
+            camera.entity.pose = sapien.Pose([-3.0, 0.0, 0.0])
+
+        group = sapien.render.RenderSystemGroup(
+            [first.render_system, second.render_system, shared_render])
+        camera_group = group.create_camera_group(cameras, ["Color"])
+        try:
+            group.gpu_init()
+            group.update_render()
+            camera_group.take_picture()
+            before = picture(camera_group, "Color")[..., SIZE // 2, SIZE // 2, 0].copy()
+            # both scenes resolve through the same shared system, so both hold several
+            self.assertAlmostEqual(float(before[0]), float(before[1]), delta=2.0)
+
+            # every changed environment must reach the one renderer upload
+            first.set_ambient_light([0.9, 0.9, 0.9])
+            second.set_ambient_light([0.02, 0.02, 0.02])
+            group.update_render()
+            camera_group.take_picture()
+            after = picture(camera_group, "Color")[..., SIZE // 2, SIZE // 2, 0].astype(np.float32)
+        finally:
+            group.close()
+            for scene in (first, second, shared_scene):
+                scene.close()
+
+        # gamma 2.2 of 0.9 and 0.02: 243 and 43 of 255, while the stale 0.5 is 186
+        self.assertGreater(float(after[0]), 200.0, f"the first environment lit up: {after}")
+        self.assertLess(float(after[1]), 80.0, f"the second environment went dark: {after}")
 
 
 class TestBatchPoses(unittest.TestCase):
@@ -670,6 +718,172 @@ class TestBatchAlphaShadows(unittest.TestCase):
         self.assertLess(half, 0.95 * clear,
                         f"a 50% BLEND surface must still block some shadow rays "
                         f"(clear={clear}, blend={half})")
+
+
+# one quad facing -x, in OBJ's 1-based indices
+QUAD_VERTICES = """v 0 -1 -1
+v 0 1 -1
+v 0 1 1
+v 0 -1 1
+"""
+
+
+def stacked_quads(count: int) -> tuple[str, str]:
+    """`count` coincident quads and their materials. Distinct materials are what makes the importer
+    keep one mesh per layer, i.e. several geometries of the model's single BLAS instance, which is
+    what a body carrying stacked visuals looks like."""
+    obj = "mtllib stacked.mtl\n"
+    for layer in range(count):
+        base = 1 + 4 * layer
+        obj += (f"o layer{layer}\nusemtl layer{layer}\n{QUAD_VERTICES}"
+                f"f {base} {base + 2} {base + 1}\nf {base} {base + 3} {base + 2}\n")
+    mtl = "".join(f"newmtl layer{layer}\nKd 1 1 1\nKa 0 0 0\nillum 2\n"
+                  for layer in range(count))
+    return obj, mtl
+
+
+class TestBatchStackedAlpha(unittest.TestCase):
+    """Two coincident BLEND shapes of one body draw their coverage independently: the camera sees
+    through, and light reaches a surface behind, only when both draws pass, so a 50% pair keeps a
+    quarter. Keying the draw by the TLAS instance, which every shape of a body shares, made the
+    two shapes take the same decision and behave like a single one."""
+
+    def setUp(self) -> None:
+        self._directory = tempfile.TemporaryDirectory()
+
+    def tearDown(self) -> None:
+        self._directory.cleanup()
+
+    def _mesh(self, count: int) -> str:
+        obj, mtl = stacked_quads(count)
+        (Path(self._directory.name) / "stacked.mtl").write_text(mtl)
+        path = Path(self._directory.name) / f"stacked_{count}.obj"
+        path.write_text(obj)
+        return str(path)
+
+    @staticmethod
+    def _blend_material() -> "sapien.render.RenderMaterial":
+        material = sapien.render.RenderMaterial(base_color=[1.0, 1.0, 1.0, 0.5], roughness=1.0)
+        material.alpha_mode = "blend"
+        # a coincident quad must cover a shadow ray from either side
+        material.two_sided = True
+        return material
+
+    def test_a_coincident_blend_pair_leaves_a_quarter_of_the_pixels_uncovered(self) -> None:
+        scene = make_scene(ambient=0.0)
+        builder = scene.create_actor_builder()
+        builder.add_visual_from_file(self._mesh(2), material=self._blend_material())
+        builder.build_kinematic()
+        camera = scene.add_camera("camera", SIZE, SIZE, 1.0, 0.05, 20.0,
+                                  render_config=batch_config())
+        camera.entity.pose = sapien.Pose([-3.0, 0.0, 0.0])
+
+        group, camera_group = render_group([camera], ["Segmentation"])
+        try:
+            group.update_render()
+            camera_group.take_picture()
+            segmentation = picture(camera_group, "Segmentation")[0]
+        finally:
+            group.close()
+            scene.close()
+
+        covered = segmentation[..., 1] > 0
+        # the quad spans +/-1 m at 3 m, i.e. about +/-19 px around the centre; read well inside it
+        window = covered[SIZE // 2 - 10:SIZE // 2 + 10, SIZE // 2 - 10:SIZE // 2 + 10]
+        # every pixel draws independently: 400 samples put the standard error of the uncovered
+        # fraction (0.25) at 0.022, far from the 0.5 one shared draw leaves
+        self.assertAlmostEqual(float((~window).mean()), 0.25, delta=0.08,
+                               msg="a 50% pair leaves 0.25 uncovered, not 0.5")
+
+    def test_a_coincident_blend_pair_passes_a_quarter_of_the_light(self) -> None:
+        def patch(count: int) -> float:
+            scene = make_scene(ambient=0.0)
+            scene.add_ground(0.0)
+            builder = scene.create_actor_builder()
+            # laid flat 0.6 m above the ground, 1 m across: a light straight down casts the
+            # plate's shadow onto the patch the camera reads through the plate's footprint
+            builder.add_visual_from_file(
+                self._mesh(count), scale=[0.5, 0.5, 0.5],
+                material=self._blend_material())
+            builder.set_initial_pose(
+                sapien.Pose([0.0, 0.0, 0.6], [0.7071068, 0.0, 0.7071068, 0.0]))
+            builder.build_kinematic()
+            scene.add_directional_light([0.0, 0.0, -1.0], [3.0, 3.0, 3.0], shadow=True)
+            config = sapien.render.RenderConfig("rt_batch", preset="lambert")
+            config["shadows"] = True
+            # each sample draws both shapes' shadow decisions again, so more samples average the
+            # 0.25 pass fraction instead of its per-pixel tone-mapped draws
+            config["spp"] = 8
+            camera = scene.add_camera("camera", SIZE, SIZE, 1.0, 0.05, 20.0,
+                                      render_config=config)
+            camera.entity.pose = sapien.Pose([-2.5, 0.0, 1.5], [0.9637, 0.0, 0.2669, 0.0])
+            group, camera_group = render_group([camera], ["Color"])
+            try:
+                group.update_render()
+                camera_group.take_picture()
+                colour = picture(camera_group, "Color")[0]
+            finally:
+                group.close()
+                scene.close()
+            return float(colour[SIZE // 2 - 4:SIZE // 2 + 4,
+                                SIZE // 2 - 4:SIZE // 2 + 4, :3].mean())
+
+        one = patch(1)
+        two = patch(2)
+        self.assertGreater(one, 30.0, "the ground under one 50% plate must be lit")
+        # A 50% plate passes half the light; each pixel averages its 8 samples before the gamma
+        # curve, so its patch is E[(k/8)^(1/2.2)] for k ~ Bin(8, 0.5) of a clear one. The coincident
+        # pair passes 0.5 * 0.5 (k ~ Bin(8, 0.25)), about 0.68 of the one-plate patch; two shapes
+        # that share one draw leave the ratio at 1. 64 pixels of 8 samples put the sampling error
+        # near 0.04.
+        ratio = two / max(one, 1e-6)
+        self.assertLess(ratio, 0.8,
+                        f"two stacked 50% shapes pass a quarter of the light "
+                        f"(one={one}, two={two})")
+        self.assertGreater(ratio, 0.45,
+                           f"two stacked 50% shapes still pass some light "
+                           f"(one={one}, two={two})")
+
+
+class TestBatchPointCloudShadows(unittest.TestCase):
+    """A point is a sphere inside a bounding box, and its shadow ray must solve the sphere exactly
+    as the camera ray does. The box of a point's own visible surface is a candidate on every
+    shadow ray that leaves through it, so treating any box candidate as blocking left every lit
+    point lit by ambient and emission only."""
+
+    def _centre_colour(self, shadows: bool, name: str) -> np.ndarray:
+        scene = make_scene(ambient=0.0)
+        cloud = sapien.render.RenderPointCloudComponent(1)
+        cloud.set_vertices(np.array([[0.0, 0.0, 0.0]], np.float32))
+        cloud.set_attribute("color", np.array([[1.0, 1.0, 1.0, 1.0]], np.float32))
+        cloud.set_attribute("scale", np.array([0.4], np.float32))
+        entity = sapien.Entity()
+        entity.add_component(cloud)
+        scene.add_entity(entity)
+        # The camera looks slightly down at the point from (-3, 0, 0.5), so the centre pixel hits
+        # the sphere at (-0.395, 0, 0.066): 5 mm inside the box's -x face. A light travelling along
+        # the surface normal's opposite makes that point's shadow ray leave the box at t = 5.5 mm,
+        # past the ray's 1 mm start, so only the sphere test can let it pass.
+        scene.add_directional_light([0.9864, 0.0, -0.1644], [3.0, 3.0, 3.0])
+        config = sapien.render.RenderConfig("rt_batch")
+        config["shadows"] = shadows
+        camera = scene.add_camera(name, SIZE, SIZE, 1.0, 0.05, 20.0, render_config=config)
+        camera.entity.pose = sapien.Pose([-3.0, 0.0, 0.5], [0.9966, 0.0, 0.0825, 0.0])
+        group, camera_group = render_group([camera], ["Color"])
+        try:
+            group.update_render()
+            camera_group.take_picture()
+            return picture(camera_group, "Color")[0, SIZE // 2, SIZE // 2, :3].astype(np.float32)
+        finally:
+            group.close()
+            scene.close()
+
+    def test_a_point_does_not_shadow_itself(self) -> None:
+        lit = self._centre_colour(False, "lit")
+        shadowed = self._centre_colour(True, "shadowed")
+        self.assertGreater(float(lit.max()), 30.0, "the point must be lit without shadows")
+        np.testing.assert_allclose(shadowed, lit, atol=2.0,
+                                   err_msg="the ray leaving a point's surface must pass")
 
 
 if __name__ == "__main__":
