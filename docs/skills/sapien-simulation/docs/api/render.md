@@ -77,7 +77,7 @@ Agent-facing compact API table. Source of truth is checked-in `.pyi`/wrapper sou
 |---|---|---|---|
 | `cast_shadow` | `bool` | Whether the body casts shadows in rasterization and ray tracing (`True` by default). | `False`: shadow rays and shadow maps ignore it; it stays visible (also in reflections and through glass) and path-traced bounces still hit it, so it still darkens ambient light. Setup-only for a sealed `RenderSystemGroup`: set it before `gpu_init()`, because the group records shadow draws and acceleration structures then. |
 | `shading_mode` | `int` | Rasterization G-buffer shading mode (`0` by default). | Setup-only for a sealed `RenderSystemGroup`: set before `gpu_init()`, because the group bakes G-buffer draw calls then. |
-| `visibility` | `float` | Per-body visibility multiplier in `[0, 1]` (`1.0` by default). | Setup-only for a sealed `RenderSystemGroup`: set before `gpu_init()`, because the group bakes visibility into recorded draws and object tables then. |
+| `visibility` | `float` | Per-body visibility multiplier in `[0, 1]` (`1.0` by default): part of the body's geometry coverage, in rasterization and in ray tracing. | Setup-only for a sealed `RenderSystemGroup`: set before `gpu_init()`, because the group bakes visibility into recorded draws and object tables then. A raster shadow map cannot vary depth, so it ignores a partial visibility and lets the body cast a full shadow until it reaches 0 (or `cast_shadow = False`). |
 
 ### Methods/properties
 
@@ -100,7 +100,7 @@ Agent-facing compact API table. Source of truth is checked-in `.pyi`/wrapper sou
 ## `sapien.render.RenderConfig`
 
 - Use: Per-consumer render configuration; consumers copy it at construction. Every pack directory needs `pack.json`; unknown keys, wrong types, and out-of-range values raise `RuntimeError` at assignment.
-- Built-in packs: `default` / `vr_default` (`exposure=1`, `toneMapper=2` [`0..5`: gamma2.2/sRGB/ACES/PBR Neutral/AgX/Filmic], `ambientOcclusionStrength=0.65`, `ambientOcclusionRadius=0.3`, outputs incl. `AmbientOcclusion`, `Material`), `point`, `minimal`, `trivial`, `vertex_color`, `rt` (presets `preview`/`production`; `spp=32`, `maxDepth=8`, `russianRoulette=True`, `lightSampling="mis"`, `clampIndirect=0`, `post=["bloom","color_grade","tonemap","lens"]`; AOVs `Depth`, `MotionVector`, `Emission`, `DiffuseDirect`, `SpecularDirect`, `DiffuseIndirect`, `SpecularIndirect`, `HdrColor`, `Color`), `shadow_catcher`, `rt_batch` (presets `visibility`/`lambert`/`pbr`; `shading`, `shadows`, `maxShadowLights`, `spp=1`, `exposure=1`, `toneMapper=0..5`; renders only via `RenderCameraGroup`).
+- Built-in packs: `default` / `vr_default` (`exposure=1`, `toneMapper=2` [`0..5`: gamma2.2/sRGB/ACES/PBR Neutral/AgX/Filmic], `ambientOcclusionStrength=0.65`, `ambientOcclusionRadius=0.3`, outputs incl. `AmbientOcclusion` (`r32f`, half resolution), `Material`), `point` (declares `exposure`, which its composite does not apply, and no `toneMapper`), `minimal` (fixed gamma 2.2, no parameters), `trivial`, `vertex_color` (unlit; no parameters), `rt` (presets `preview`/`production`; `spp=32`, `maxDepth=8`, `russianRoulette=True`, `lightSampling="mis"`, `clampIndirect=0`, `post=["bloom","color_grade","tonemap","lens"]`; AOVs `Depth`, `MotionVector`, `Emission`, `DiffuseDirect`, `SpecularDirect`, `DiffuseIndirect`, `SpecularIndirect`, `HdrColor`, `Color`), `shadow_catcher` (`spp=32`, `maxDepth=8`, `russianRoulette=True`, `post=["tonemap"]`), `rt_batch` (presets `visibility`/`lambert`/`pbr`; `shading`, `shadows`, `maxShadowLights`, `spp=1`, `exposure=1`, `toneMapper=0..5` (default `0`); renders only via `RenderCameraGroup`).
 
 ### Methods/properties
 
@@ -113,7 +113,7 @@ Agent-facing compact API table. Source of truth is checked-in `.pyi`/wrapper sou
 | `kind` / `is_ray_tracing` / `is_batch_ray_tracing` | property | `Literal['raster', 'ray_tracing', 'batch_ray_tracing']` / `bool` / `bool` | `is_ray_tracing` is `True` for both `ray_tracing` and `batch_ray_tracing`. |
 | `parameters` / `presets` / `properties` | property | `dict[str, dict[str, Any]]` / `list[str]` / `dict[str, bool \| int \| float \| str]` | Manifest schema (file order), preset names, and explicit assignments. |
 | `denoiser` | property | `Literal['none', 'oidn', 'optix']` (r/w) | Non-`'none'` rejected by raster and `rt_batch` packs. |
-| `msaa` | property | `int` (r/w) | One of `1, 2, 4, 8`; raster only (disallowed with `"post"`). |
+| `msaa` | property | `int` (r/w) | One of `1, 2, 4, 8`; assigning anything else raises. Only the forward raster packs (`minimal`, `trivial`, `vertex_color`) honour it: the deferred packs (`default`, `vr_default`, `point`) force it to 1, and the ray-tracing renderers ignore it, both silently. A raster pack's `"post"` chain raises with MSAA > 1. |
 | `picture_formats` | property | `dict[str, str]` (r/w) | Supported by raster and `rt_batch` (e.g. `{"Color": "r32g32b32a32Sfloat"}`); standalone `ray_tracing` raises on non-empty maps. |
 
 ## `sapien.render.RenderCameraComponent`
@@ -210,7 +210,7 @@ image width/height ratio, including portrait images.
 | `gpu_wait_for` | method | `gpu_wait_for(self, array: Any) -> None` | Make the group's CUDA stream wait for a JAX/Torch/CuPy array (or `sapien.CudaArray`) without blocking the host. | Pass the output of a consumer that read the pictures (or wrote `cuda_poses`) on another stream; the next `take_picture()` / `update_render()` then runs after it. |
 | `set_cuda_pose` | method | `set_cuda_pose(self, camera: RenderCameraComponent, pose: sapien.Pose) -> None` | Synchronous host-to-device copy of one CPU-authored camera pose into its CUDA row, ordered on the group's configured CUDA stream. | Takes effect at the next `update_render()`. |
 | `set_pose_mode` | method | `set_pose_mode(self, camera: RenderCameraComponent, mode: Literal['static', 'cpu', 'cuda']) -> None` | Configure a free camera's pose mode after `create_camera_group()` and before `gpu_init()`. | `'static'` default (one-time CPU snapshot); `'cpu'` host-driven uploads per `update_render()`; `'cuda'` group CUDA row moved via `cuda_poses`/`set_cuda_pose`. Mounted cameras cannot be configured. |
-| `take_picture` | method | `take_picture(self) -> None` | Render the group's cameras and copy the pictures into its CUDA buffers. | Returns once submitted; blocks only for the group's previous capture. The copy waits for all work already on the group's CUDA stream. Releases the GIL; calls into one group from several threads are serialized. |
+| `take_picture` | method | `take_picture(self) -> None` | Render the group's cameras and copy the pictures into its CUDA buffers. | Rasterization and `rt_batch` groups record every camera and copy into one command buffer submitted once; an `rt` group renders each camera in turn, because a standalone ray-tracing pack traces one camera per submission. Returns once submitted; blocks only for the group's previous capture. The copy waits for all work already on the group's CUDA stream. A member camera's own `take_picture()` makes the group re-record on its next frame (after waiting for that submission), so material, opacity/cull-mode and pipeline changes since the group's last frame show without another `update_render()`. Releases the GIL; calls into one group from several threads are serialized. |
 
 ## `sapien.render.RenderCubemap`
 
@@ -266,7 +266,7 @@ image width/height ratio, including portrait images.
 | Member | Type | Use | Notes |
 |---|---|---|---|
 | `shadow_half_size` | `float` | Half-extent of directional shadow frustum (default `10.0`). | 3 cascades at `0.15x/0.40x/1.0x`; CPU real-time. |
-| `softness` | `float` | Angular light softness for raster PCSS and RT shadow jitter (default `0.0`). | CPU real-time. |
+| `softness` | `float` | Angular light softness for raster PCSS and RT shadow jitter (default `0.0`). | CPU real-time; must be finite and non-negative. |
 
 ### Methods/properties
 
@@ -294,10 +294,10 @@ textured light rejects `texture=None` without mutation; detached lights accept i
 |---|---|---|---|
 | `color` | `np.ndarray[Literal[3], np.dtype[np.float32]]` |  |  |
 | `local_pose` | `sapien.Pose` |  |  |
-| `shadow` | `bool` | Enable shadow map casting (default `False`). | Setup-only after `RenderSystemGroup.gpu_init()`. |
+| `shadow` | `bool` | Enable shadow map casting (a directly constructed component defaults to `True`; `Scene.add_point_light` / `add_directional_light` / `add_spot_light` default to `shadow=False`). | Setup-only after `RenderSystemGroup.gpu_init()`. |
 | `shadow_far` | `float` | Shadow frustum far plane (default `10.0`). | CPU real-time. |
 | `shadow_map_size` | `int` | Shadow map resolution in px (default `2048`). | Setup-only after `RenderSystemGroup.gpu_init()`. |
-| `shadow_near` | `float` | Shadow frustum near plane (default `0.0`; `Scene.add_directional_light` sets `-10.0`, point/spot set `0.1`). | CPU real-time. |
+| `shadow_near` | `float` | Shadow frustum near plane (default `0.01`; `Scene.add_directional_light` sets `-10.0`, point/spot set `0.1`). | CPU real-time. |
 
 ### Methods/properties
 
@@ -331,7 +331,7 @@ textured light rejects `texture=None` without mutation; detached lights accept i
 | Member | Type | Use | Notes |
 |---|---|---|---|
 | `alpha_cutoff` | `float` |  | The alpha threshold of "mask" (glTF alphaCutoff, 0.5 by default). |
-| `alpha_mode` | `str` |  | glTF alphaMode of base_color.a and of the base colour texture's alpha: "blend" (the default for a new RenderMaterial) keeps it as stochastic coverage, "opaque" ignores the alpha (including imported glTF OPAQUE materials), "mask" cuts out below alpha_cutoff. |
+| `alpha_mode` | `str` |  | glTF alphaMode of base_color.a and of the base colour texture's alpha: "blend" (the default for a new RenderMaterial) keeps it as geometry coverage, "opaque" ignores the alpha (including imported glTF OPAQUE materials), "mask" cuts out below alpha_cutoff. Ray tracers draw the coverage per ray (deterministic per pixel, sample and triangle). In rasterization the opaque G-buffer pass and every shadow map alpha-test it at 0.5 (`materialCoversOpaquePass`); in a pack with a forward transparent pass (`default`, `vr_default`, `point`) a shape whose base-colour factor alpha is below 1 is routed there and blends. `minimal`'s single pass blends the coverage. `trivial` honours the mode as well: it writes the coverage as its alpha (OPAQUE 1, MASK 0 or 1, BLEND the alpha) and discards a fragment that covers nothing, so a `MASK` hole leaves no depth although the pack has no transparent pass. `vertex_color` ignores materials and draws vertex colours. Raster shadow maps ignore a partial object `visibility`: a body casts a full shadow until it is fully invisible or `cast_shadow=False`. Nothing in rasterization is stochastic. |
 | `base_color` | `Annotated[list[float], FixedSize(4)]` |  | RGBA base colour; the alpha channel is the geometry coverage (cut-out) in "mask"/"blend" alpha modes, not transparency. |
 | `base_color_texture` | `RenderTexture2D \| None` |  |  |
 | `base_weight` | `float` |  | OpenPBR `base_weight` (default `1.0`). |
@@ -474,7 +474,7 @@ textured light rejects `texture=None` without mutation; detached lights accept i
 
 | Member | Type | Use | Notes |
 |---|---|---|---|
-| `radius` | `float` | Emitter radius in metres for raster PCSS and RT shadow jitter (default `0.0`). | CPU real-time. |
+| `radius` | `float` | Emitter radius in metres for raster PCSS and RT shadow jitter (default `0.0`). | CPU real-time; must be finite and non-negative. |
 
 ### Methods/properties
 
@@ -677,7 +677,7 @@ textured light rejects `texture=None` without mutation; detached lights accept i
 |---|---|---|---|
 | `inner_fov` | `float` |  |  |
 | `outer_fov` | `float` |  |  |
-| `radius` | `float` | Emitter radius in metres for raster PCSS and RT shadow jitter (default `0.0`). | CPU real-time. |
+| `radius` | `float` | Emitter radius in metres for raster PCSS and RT shadow jitter (default `0.0`). | CPU real-time; must be finite and non-negative. |
 
 ### Methods/properties
 
@@ -898,7 +898,7 @@ textured light rejects `texture=None` without mutation; detached lights accept i
 | `get_camera_property_int` | method | `get_camera_property_int(self, key: str) -> int` |  |  |
 | `get_camera_rotation` | method | `get_camera_rotation(self) -> np.ndarray[Literal[4], np.dtype[np.float32]]` |  |  |
 | `get_content_scale` | method | `get_content_scale(self) -> float` |  |  |
-| `get_picture` | method | `get_picture(self, name: str) -> np.ndarray[Any, np.dtype[Any]]` |  | GPU PhysX dynamic bodies read CPU poses; prefer the CUDA pose path for offscreen. |
+| `get_picture` | method | `get_picture(self, name: str) -> np.ndarray[Any, np.dtype[Any]]` | Read a rendered target of the window's camera, for example `"MotionVector"` of a ray-traced pack. | GPU PhysX dynamic bodies read CPU poses; prefer the CUDA pose path for offscreen. A ray-traced `MotionVector` here reports displacement since the previous rendered frame for every pose transport (CPU, staged and direct PhysX-GPU), CUDA-driven bodies included; an idle frame after a move reports zero. |
 | `get_picture_pixel` | method | `get_picture_pixel(self, name: str, x: int, y: int) -> np.ndarray[Any, np.dtype[Any]]` |  |  |
 | `get_picture_size` | method | `get_picture_size(self, name: str) -> Annotated[list[int], FixedSize(2)]` |  |  |
 | `get_physx_gpu_pose` | method | `get_physx_gpu_pose(self, pose_index: int) -> sapien.Pose \| None` | Read one pose from the latest Viewer submission. | Direct mode performs a 28-byte D2H; staged mode reuses its host slot. |
@@ -916,13 +916,13 @@ textured light rejects `texture=None` without mutation; detached lights accept i
 | `pose_transport` | property | `pose_transport(self) -> str` | Active Viewer pose transport. |  |
 | `pose_transfer_bytes` | property | `pose_transfer_bytes(self) -> int` | Cumulative pose D2H bytes for the active transport. | Staged transfers are 28 bytes per unique rendered GPU pose per submission. |
 | `render` | method | `render(self, target_name: str, ui_windows: list[sapien.internal_renderer.UIWidget]=[]) -> None` |  |  |
-| `render_config` | property | `render_config(self) -> RenderConfig` | Copy of the render config the window was built with. |  |
+| `render_config` | property | `render_config(self) -> RenderConfig` | Render config of the current renderer: the config the window was built from, with uniform parameters read back from the live renderer (including `set_camera_property` edits). |  |
 | `resize` | method | `resize(self, width: int, height: int) -> None` |  |  |
 | `set_camera_orthographic_parameters` | method | `set_camera_orthographic_parameters(self, near: float, far: float, top: float) -> None` |  |  |
 | `set_camera_parameters` | method | `set_camera_parameters(self, near: float, far: float, fovy: float) -> None` |  |  |
 | `set_camera_pose` | method | `set_camera_pose(self, pose: sapien.Pose) -> None` |  |  |
 | `set_camera_position` | method | `set_camera_position(self, position: np.ndarray[Literal[3], np.dtype[np.float32]] \| list[float] \| tuple) -> None` |  |  |
-| `set_camera_property` | method | `set_camera_property(self, key: str, value: float) -> None<br>set_camera_property(self, key: str, value: int) -> None` | Validated against `render_config` before mutating renderer; pass `0`/`1` for bool uniforms. |  |
+| `set_camera_property` | method | `set_camera_property(self, key: str, value: float) -> None<br>set_camera_property(self, key: str, value: int) -> None` | Checked against the pack's `pack.json` before the renderer is touched: an unknown name raises "declares no parameter", a variant parameter raises, an out-of-range value raises, and an int passed for a `float` parameter is stored as a float. The value is also recorded in `window.render_config`. Pass `0`/`1` for bool uniforms. |  |
 | `set_camera_rotation` | method | `set_camera_rotation(self, quat: np.ndarray[Literal[4], np.dtype[np.float32]] \| list[float] \| tuple) -> None` |  |  |
 | `set_camera_texture` | method | `set_camera_texture(self, name: str, texture: RenderTexture2D) -> None` |  |  |
 | `set_camera_texture_array` | method | `set_camera_texture_array(self, name: str, textures: list[RenderTexture2D]) -> None` |  |  |

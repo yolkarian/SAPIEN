@@ -247,7 +247,10 @@ passes. The default pack currently contains files such as:
 
 - `gbuffer.vert` and `gbuffer.frag` for opaque geometry;
 - `gbuffer1.vert` and `gbuffer1.frag` for transparent geometry;
-- `shadow.vert` and `shadow.frag` for shadow maps (including alpha-masked and coverage discard);
+- `shadow.vert` and `shadow.frag` for shadow maps (a depth-only pass, so it can only
+  alpha-test the material's coverage: `materialCoversOpaquePass` in `common/material.glsl`
+  keeps a fragment whose coverage reaches one half, which cuts out `MASK` holes and drops the
+  `BLEND` texels below the threshold);
 - `deferred.vert` and `deferred.frag` for deferred lighting;
 - `composite.vert` and `composite0.frag` for tone mapping and the display
   targets;
@@ -405,12 +408,16 @@ The built-in passes, in chain order for the `rt` pack, are:
 | `lens` | Brown-Conrady distortion, chromatic aberration, vignette, film grain, sensor noise | `lensDistortionK1` (0), `lensDistortionK2` (0), `chromaticAberration` (0), `vignetteStrength` (0), `vignetteSmoothness` (0.5), `filmGrain` (0), `sensorReadNoise` (0), `sensorShotNoise` (0), `noiseSeed` (0) |
 | `fxaa` | FXAA 3.11 edge smoothing on display-referred colour | `fxaaEdgeThreshold` (0.125), `fxaaSubpix` (0.75) |
 
-The neutral values are seeded inside the post chain, so a pass listed without
-its parameters declared in `pack.json` renders as identity and a pass the
-shader declares but `pack.json` does not is simply not tunable: to expose one,
-declare it as a uniform parameter of `pack.json`. A parameter whose neutral
-value is not zero (`cdlSlope`, `toneMapper`, …) therefore never falls back to
-the zero-filled push constant. Every lens effect is radial in pixels, so the
+The chain seeds each pass's parameters with the values that leave a pass at its
+default effect, so a pass listed without its parameters declared in `pack.json`
+still runs at that effect and a pass the shader declares but `pack.json` does not
+is simply not tunable: to expose a parameter, declare it as a uniform parameter of
+`pack.json`. `bloom`, `color_grade` and `lens` are then identity at their seeded
+values (`bloomIntensity` 0, `exposureEV` 0, `lensDistortionK1` 0, ...), while
+`fxaa` smooths edges (`fxaaEdgeThreshold` 0.125, `fxaaSubpix` 0.75) and `tonemap`
+applies its curve (`exposure` 1, `toneMapper` 2). A seeded value that is not zero
+(`cdlSlope`, `toneMapper`, …) therefore never falls back to the zero-filled push
+constant. Every lens effect is radial in pixels, so the
 distortion, the chromatic aberration and the vignette are circular on
 non-square images; `chromaticAberration` scales the green pixel radius by
 `1 ± 2 ×` its value for the red and blue channels.
@@ -541,7 +548,12 @@ config["maxShadowLights"] = 2
 The `shadows` bool variant casts a shadow ray for each of the first
 `maxShadowLights` (default 4) lights facing the surface point, respecting
 `alpha_mode`, base-colour alpha, and `object.transparency` (`visibility`);
-later lights are unshadowed. The `spp` uniform supersamples the primary ray with a fixed,
+later lights are unshadowed. Coverage is decided per shape (stacked shapes of one
+body decide independently), and camera and shadow rays draw independent decisions
+from the same fixed hash of pixel, sample, triangle and shape, so a frame repeats
+exactly. A covered front face blocks, and so do both faces of a two-sided or
+thin-walled material; the back face of an opaque one-sided material is ignored, as
+for the camera ray. Points are spheres and cast round shadows. The `spp` uniform supersamples the primary ray with a fixed,
 deterministic Halton pattern; there is no accumulation and no denoiser, and there is
 no `SPP` preprocessor definition. The BSDF lives in `vulkan_shader/common/openpbr.glsl`,
 shared with the `rt` pack, so a custom batched pack and the `rt` pack shade a surface under
@@ -635,6 +647,19 @@ custom deferred pack that wants the layers declares both. `textures[]` has `max_
 slots (`sapien.render.set_global_config`, default 512); slot 0 always holds the white
 default texture, and a scene that needs more distinct textures raises `RuntimeError`.
 `materials[]` grows with the scene. Line and point sets have no material.
+
+Alpha modes: `materialCoverage(material, texelAlpha)` turns `base_color.a` (times the base
+colour texture's alpha) into geometry coverage — `alpha_mode` `0` always 1, `1` (`"mask"`) 0 or
+1 at `alphaCutoff`, `2` (`"blend"`) the alpha itself. A pass that can blend (the forward
+G-buffer pass of `minimal` and `trivial`, the transparent pass of a deferred pack) writes that
+coverage as alpha and lets the pipeline blend with `SrcAlpha`/`OneMinusSrcAlpha`. A pass that
+cannot blend or vary depth — the opaque G-buffer pass of a deferred pack and any `shadow.frag`
+— calls `materialCoversOpaquePass(material, texelAlpha)` instead, the alpha test at one half,
+and discards the fragment otherwise; it must also write an alpha of 1, since the deferred
+lighting pass reads only RGB. The renderer routes a shape by its base-colour factor alpha
+(`SVMetallicMaterial::getOpacity`), so only `BLEND` factors at or above 1 with a partially
+transparent texture reach an opaque pass, where the alpha test is the usual approximation.
+Reuse both helpers rather than open-coding the threshold.
 
 Per-object custom fields are declared with
 `#define SAPIEN_CUSTOM_OBJECT_DATA struct CustomObjectData { ... };` before the include in
