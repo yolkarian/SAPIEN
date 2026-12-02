@@ -40,10 +40,12 @@ void update_object_transforms(float **scene_transform_buffers, float **rt_instan
                               int pose_stride, int count, CUstream_st *stream);
 
 /** Camera buffer stores the view matrix at float 0 and inverse view matrix at float 32. When
- *  CameraData names prev-slot offsets, the kernel first copies the current view matrices into
- *  them, so the shader's MotionVector sees the transforms of the previous frame. */
+ *  CameraData names prev-slot offsets, the kernel copies the current view matrices into them so
+ *  the shader's MotionVector sees the transforms of the previous frame. `seed_prev` (the first
+ *  update after gpu_init()) writes the matrices computed by this call into both slots instead,
+ *  so the first rendered frame reports no camera motion. */
 void update_camera_transforms(CameraData *cameras, float *poses, int pose_stride, int count,
-                              CUstream_st *stream);
+                              int seed_prev, CUstream_st *stream);
 
 } // namespace sapien_renderer
 } // namespace sapien

@@ -45,7 +45,9 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 // order: point, directional, spot, parallelogram) get one shadow ray each per sample; later
 // lights light it unshadowed. A shadow ray passes the uncovered part of a surface -- the MASK
 // cut-outs and the BLEND alpha -- and its covered part blocks it: shadows are hard and uncoloured,
-// so transmission lets no light through and any covered surface blocks from either side.
+// so transmission lets no light through. Covered front faces block, and so do both faces of
+// two-sided and thin-walled materials; a back face of an opaque one-sided material is ignored,
+// exactly as the camera ray ignores it.
 #if defined(SHADOWS) && !defined(MAX_SHADOW_LIGHTS)
 #define MAX_SHADOW_LIGHTS 4
 #endif
@@ -106,22 +108,26 @@ layout(push_constant) uniform Constants {
 // environment of the camera row this invocation renders; set first thing in main()
 int envIndex;
 
-// The pixel and sample every stochastic alpha decision of this invocation belongs to; set per
-// sample in main(). The decisions are a pure function of them and the triangle, so a frame
-// always renders the same picture.
-uint pixelSeed;
-int sampleIndex;
+// The pixel and sample every stochastic alpha decision of this invocation belongs to, hashed;
+// set per sample in main(). The decisions are a pure function of it and the triangle, so a
+// frame always renders the same picture.
+uint sampleHash;
 
 // Streams of the stochastic alpha decisions: the camera's geometry coverage and a shadow ray's
 // pass-through. A triangle covers the same fraction of pixels in both, drawn independently.
 #define BATCH_CAMERA_COVERAGE_STREAM 0u
 #define BATCH_SHADOW_COVERAGE_STREAM 1u
 
-/** Uniform [0, 1) decision for one (pixel, sample, triangle, stream): a camera coverage pass and
- *  a shadow pass draw independent decisions, but either repeats a frame exactly. */
+/** Uniform [0, 1) decision for one (pixel, sample, shape, triangle, stream): a camera coverage
+ *  pass and a shadow pass draw independent decisions, but either repeats a frame exactly.
+ *  `instance` is the per-shape geometry-instance index, not the TLAS instance: every shape of a
+ *  body shares one TLAS instance, and stacked shapes must decide independently. The triangle's
+ *  key is hashed together with the sample's, not XORed onto it: an XOR made every two
+ *  triangles' decisions differ by the same constant bits in every pixel, so a coincident pair
+ *  was always both covered, or never both. */
 float batchCoverageDecision(int instance, int primitive, uint stream) {
-  uint hash = tea(uint(instance), uint(primitive) ^ (stream * 0x9E3779B9u));
-  hash ^= tea(uint(pixelSeed), uint(sampleIndex) * 0x85EBCA6Bu);
+  uint triangleKey = tea(uint(instance), uint(primitive) ^ (stream * 0x9E3779B9u));
+  uint hash = tea(sampleHash, triangleKey);
   return float(hash & 0x00FFFFFFu) / float(0x01000000);
 }
 
@@ -464,7 +470,7 @@ Surface traceScene(int envIndex, vec3 origin, vec3 direction, float tMin) {
         continue;
       }
       if (coverage < 1.0 &&
-          batchCoverageDecision(instanceId, primitive, BATCH_CAMERA_COVERAGE_STREAM) >= coverage) {
+          batchCoverageDecision(instance, primitive, BATCH_CAMERA_COVERAGE_STREAM) >= coverage) {
         continue;
       }
 
@@ -548,8 +554,10 @@ Surface traceScene(int envIndex, vec3 origin, vec3 direction, float tMin) {
  *
  *  Candidates are resolved one by one, not with the opaque flag: a shadow ray passes the
  *  uncovered part of a surface (OPAQUE is always covered, MASK cut-outs and BLEND fractions are
- *  drawn from BATCH_SHADOW_COVERAGE_STREAM). Shadow rays are hard and uncoloured, so a covered
- *  surface blocks from either side and transmission lets no light through. */
+ *  drawn from BATCH_SHADOW_COVERAGE_STREAM). Shadow rays are hard and uncoloured, so transmission
+ *  lets no light through and a covered surface blocks; covered front faces and both faces of
+ *  two-sided or thin-walled materials count, back faces of opaque one-sided materials do not,
+ *  matching the camera trace. */
 float lit(int envIndex, vec3 origin, vec3 direction, float tMax) {
   if (tMax <= 0.001) {
     return 1.0;
@@ -569,8 +577,27 @@ float lit(int envIndex, vec3 origin, vec3 direction, float tMax) {
     }
     if (rayQueryGetIntersectionTypeEXT(query, false) ==
         gl_RayQueryCandidateIntersectionAABBEXT) {
-      // point spheres: opaque for a shadow ray, as the old all-opaque query treated them
-      return 0.0;
+      // A point's candidate is its bounding box; only the sphere inside it casts a shadow, with
+      // the test traceScene runs. The near root of a ray leaving the sphere's own surface is
+      // non-positive, so a point does not shadow itself.
+      int pointSetId = pointInstances[environment.pointInstanceOffset + customIndex];
+      Point point = points[nonuniformEXT(pointSetId)].p[primitive];
+      vec3 objectOrigin = rayQueryGetIntersectionObjectRayOriginEXT(query, false);
+      vec3 objectDirection = rayQueryGetIntersectionObjectRayDirectionEXT(query, false);
+      vec3 oc = objectOrigin - point.position;
+      float qa = dot(objectDirection, objectDirection);
+      float qb = 2.0 * dot(oc, objectDirection);
+      float qc = dot(oc, oc) - point.scale * point.scale;
+      float discriminant = qb * qb - 4.0 * qa * qc;
+      if (discriminant < 0.0) {
+        continue;
+      }
+      // the object-space ray shares the world ray's parameter, so t compares with the query range
+      float t = (-qb - sqrt(discriminant)) / (2.0 * qa);
+      if (t >= 0.001 && t <= tMax) {
+        return 0.0;
+      }
+      continue;
     }
     int instance = environment.geometryInstanceOffset + customIndex + geometry;
     uint geometryIndex = geometryInstances.i[instance].geometryIndex;
@@ -594,7 +621,7 @@ float lit(int envIndex, vec3 origin, vec3 direction, float tMax) {
         materialCoverage(material, texelAlpha) * (1.0 - clamp(object.transparency, 0.0, 1.0));
     if (coverage <= 0.0 ||
         (coverage < 1.0 &&
-         batchCoverageDecision(instanceId, primitive, BATCH_SHADOW_COVERAGE_STREAM) >=
+         batchCoverageDecision(instance, primitive, BATCH_SHADOW_COVERAGE_STREAM) >=
              coverage)) {
       continue;
     }
@@ -775,9 +802,9 @@ void main() {
   bool anyHit = false;
 
   int samples = clamp(spp, 1, BATCH_MAX_SPP);
-  pixelSeed = uint(id.y * width + id.x);
+  uint pixelSeed = uint(id.y * width + id.x);
   for (int s = 0; s < samples; ++s) {
-    sampleIndex = s;
+    sampleHash = tea(pixelSeed, uint(s) * 0x85EBCA6Bu);
     // one sample reads the pixel centre, exactly like a rasterizer's pixel; more samples spread
     // a fixed Halton(2, 3) pattern over the pixel
     vec2 offset = samples == 1 ? vec2(0.5) : haltonSample(s);

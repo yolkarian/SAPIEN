@@ -466,6 +466,39 @@ class RtGroupedMotionVector(unittest.TestCase):
             group.close()
             scene.close()
 
+    def test_a_pose_written_before_the_first_update_is_not_motion(self) -> None:
+        """The gpu_init() snapshot never rendered, so it is no frame's predecessor: a camera moved
+        between gpu_init() and the first update_render() reports zero motion on that frame, and
+        its real displacement from then on."""
+        scene, group, camera_group, camera = self._scene_and_group("cuda")
+        try:
+            # the CUDA row is written after the CPU snapshot gpu_init() uploaded
+            camera_group.set_cuda_pose(camera, sapien.Pose([-3.0, -0.25, 0.0]))
+            group.update_render()
+            camera_group.take_picture()
+            np.testing.assert_allclose(self._box_motion(camera_group), 0.0, atol=1e-4,
+                                       err_msg="the first frame measures from itself")
+
+            # the camera holds still: still no motion
+            group.update_render()
+            camera_group.take_picture()
+            np.testing.assert_allclose(self._box_motion(camera_group), 0.0, atol=1e-4)
+
+            # a later move is the displacement since the previous frame, not since gpu_init()
+            camera_group.set_cuda_pose(camera, sapien.Pose([-3.0, -0.45, 0.0]))
+            group.update_render()
+            camera_group.take_picture()
+            moved = self._box_motion(camera_group)
+            fx = camera.get_intrinsic_matrix()[0, 0]
+            front_z = 3.0 - 0.4
+            np.testing.assert_allclose(
+                moved[0], -0.2 * fx / front_z, atol=0.6,
+                err_msg=f"expected the analytic pinhole displacement, got {moved}",
+            )
+        finally:
+            group.close()
+            scene.close()
+
 
 class RtGroupedObjectMotion(unittest.TestCase):
     """The grouped GPU path writes the TLAS instance rows from the CUDA pose buffer, so the
