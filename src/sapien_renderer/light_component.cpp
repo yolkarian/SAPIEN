@@ -3,6 +3,7 @@
 #include "sapien/scene.h"
 #include <svulkan2/scene/light.h>
 #include <svulkan2/scene/scene.h>
+#include <cmath>
 
 namespace sapien {
 namespace sapien_renderer {
@@ -360,8 +361,9 @@ void SapienRenderSpotLightComponent::internalApplyShadowEnabled() {
 }
 
 void SapienRenderPointLightComponent::setRadius(float radius) {
-  if (radius < 0.f) {
-    throw std::runtime_error("point light radius must be non-negative");
+  // a NaN or infinite radius would turn every `rt` shadow ray toward this light into NaN
+  if (!std::isfinite(radius) || radius < 0.f) {
+    throw std::runtime_error("point light radius must be finite and non-negative");
   }
   mRadius = radius;
   if (mPointLight) {
@@ -371,8 +373,8 @@ void SapienRenderPointLightComponent::setRadius(float radius) {
 }
 
 void SapienRenderDirectionalLightComponent::setSoftness(float softness) {
-  if (softness < 0.f) {
-    throw std::runtime_error("directional light softness must be non-negative");
+  if (!std::isfinite(softness) || softness < 0.f) {
+    throw std::runtime_error("directional light softness must be finite and non-negative");
   }
   mSoftness = softness;
   if (mDirectionalLight) {
@@ -382,8 +384,8 @@ void SapienRenderDirectionalLightComponent::setSoftness(float softness) {
 }
 
 void SapienRenderSpotLightComponent::setRadius(float radius) {
-  if (radius < 0.f) {
-    throw std::runtime_error("spot light radius must be non-negative");
+  if (!std::isfinite(radius) || radius < 0.f) {
+    throw std::runtime_error("spot light radius must be finite and non-negative");
   }
   mRadius = radius;
   if (mSpotLight) {
