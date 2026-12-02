@@ -599,24 +599,37 @@ float SapienRendererWindow::getCameraPropertyFloat(std::string const &name) cons
 }
 
 void SapienRendererWindow::setCameraProperty(std::string const &name, float property) {
-  if (mSVulkanRenderer->getCustomPropertyType(name) ==
-      svulkan2::renderer::CustomPropertyType::eFloat) {
-    mRenderConfig.setParameter(name, property);
-  }
-  mSVulkanRenderer->setCustomProperty(name, property);
+  setCameraParameter(name, property);
 }
 void SapienRendererWindow::setCameraProperty(std::string const &name, int property) {
-  if (mSVulkanRenderer->getCustomPropertyType(name) ==
-      svulkan2::renderer::CustomPropertyType::eInt) {
-    // a bool uniform travels as an int specialization constant; keep the parameter a bool
-    auto const parameters = mRenderConfig.describeParameters();
-    auto const it = std::find_if(parameters.begin(), parameters.end(),
-                                 [&](RenderConfigParameter const &p) { return p.name == name; });
-    mRenderConfig.setParameter(name, it != parameters.end() && it->type == "bool"
-                                         ? PackValue(property != 0)
-                                         : PackValue(property));
+  // a bool uniform travels as an int; pack.json declares it a bool, which takes no int
+  auto const parameters = mRenderConfig.describeParameters();
+  auto const it = std::find_if(parameters.begin(), parameters.end(),
+                               [&](RenderConfigParameter const &p) { return p.name == name; });
+  setCameraParameter(name, it != parameters.end() && it->type == "bool" ? PackValue(property != 0)
+                                                                        : PackValue(property));
+}
+
+void SapienRendererWindow::setCameraParameter(std::string const &name, PackValue property) {
+  // pack.json owns the parameter set, the types and the ranges, as for camera properties:
+  // validate first, so an unknown name or a rejected value reaches neither the renderer nor the
+  // config. An int for a float parameter comes back as a float.
+  PackValue value = mRenderConfig.checkParameter(name, std::move(property));
+  if (mRenderConfig.isVariantParameter(name)) {
+    throw std::runtime_error("window property \"" + name +
+                             "\" is a variant parameter of shader pack \"" +
+                             mRenderConfig.getShaderPack() +
+                             "\": it selects shader source, so set it on a RenderConfig and "
+                             "pass that to set_render_config");
   }
-  mSVulkanRenderer->setCustomProperty(name, property);
+  if (std::holds_alternative<float>(value)) {
+    mSVulkanRenderer->setCustomProperty(name, std::get<float>(value));
+  } else if (std::holds_alternative<bool>(value)) {
+    mSVulkanRenderer->setCustomProperty(name, std::get<bool>(value) ? 1 : 0);
+  } else {
+    mSVulkanRenderer->setCustomProperty(name, std::get<int>(value));
+  }
+  mRenderConfig.setParameter(name, std::move(value));
 }
 
 void SapienRendererWindow::setCameraTexture(std::string const &name,

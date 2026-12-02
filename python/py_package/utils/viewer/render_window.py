@@ -1,3 +1,4 @@
+import warnings
 from importlib.resources import files
 from pathlib import Path
 
@@ -27,6 +28,28 @@ def build_config_for_pack(pack: str, current: "sapien.render.RenderConfig"):
             # the new pack declares the name with another type or range: keep its default
             continue
     return config
+
+
+def list_window_packs(shader_root: Path) -> list[tuple[Path, str]]:
+    """The packs under `shader_root` a window can display, with their shader type.
+
+    A batched pack renders only through a camera group, so it is left out. A pack whose
+    pack.json this build cannot load is skipped with a warning naming the pack and the error,
+    so a typo does not silently drop the pack from the render panel.
+    """
+    packs: list[tuple[Path, str]] = []
+    for pack in sorted(shader_root.iterdir()):
+        if not pack.is_dir() or not (pack / "pack.json").is_file():
+            continue
+        try:
+            config = sapien.render.RenderConfig(str(pack))
+        except RuntimeError as exc:
+            warnings.warn(f"skipping shader pack {pack}: {exc}", stacklevel=2)
+            continue
+        if config.kind == "batch_ray_tracing":
+            continue
+        packs.append((pack, "rt" if config.kind == "ray_tracing" else "rast"))
+    return packs
 
 
 class _ParameterBinding:
@@ -88,6 +111,20 @@ class RenderOptionsWindow(Plugin):
         self.shader_index = index
         self.ui_window = None
 
+    def request_shader(self, index):
+        """Switch to the pack at `index` before the next frame.
+
+        The Shader combo's callback runs while the window is still building this frame's
+        widgets; the parameter widgets after it would then read parameters the new pack does
+        not declare. `before_render` applies the switch between frames instead.
+        """
+        self._pending_shader_index = index
+
+    def before_render(self):
+        if self._pending_shader_index is not None:
+            index, self._pending_shader_index = self._pending_shader_index, None
+            self.set_shader(index)
+
     def reset(self):
         self.ui_window = None
         self.shader_dir = None
@@ -95,6 +132,7 @@ class RenderOptionsWindow(Plugin):
         self.shader_list = None
         self.shader_type = None
         self.shader_types = None
+        self._pending_shader_index = None
 
     @property
     def is_rt(self):
@@ -161,22 +199,10 @@ class RenderOptionsWindow(Plugin):
         self.shader_list = []
         self.shader_types = []
 
-        try:
-            all_shader_dir = Path(str(files("sapien").joinpath("vulkan_shader")))
-
-            for f in sorted(all_shader_dir.iterdir()):
-                if not f.is_dir() or not (f / "pack.json").is_file():
-                    continue
-                try:
-                    cfg = sapien.render.RenderConfig(str(f))
-                except RuntimeError:
-                    continue
-                if cfg.kind == "batch_ray_tracing":
-                    continue
-                self.shader_list.append(f)
-                self.shader_types.append("rt" if cfg.kind == "ray_tracing" else "rast")
-        except Exception:
-            pass
+        all_shader_dir = Path(str(files("sapien").joinpath("vulkan_shader")))
+        for pack, shader_type in list_window_packs(all_shader_dir):
+            self.shader_list.append(pack)
+            self.shader_types.append(shader_type)
 
         self.shader_type = default_type
         self.shader_dir = str(default_shader_dir)
@@ -203,7 +229,7 @@ class RenderOptionsWindow(Plugin):
                 .Style("select")
                 .BindItems(self, "shader_name_list")
                 .BindIndex(self, "shader_index")
-                .Callback(lambda p: self.set_shader(p.index)),
+                .Callback(lambda p: self.request_shader(p.index)),
                 R.UIConditional()
                 .Bind(self, "is_rt")
                 .append(

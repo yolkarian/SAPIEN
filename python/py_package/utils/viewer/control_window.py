@@ -430,14 +430,16 @@ class ControlWindow(Plugin):
     def _handle_gpu_pick(self, viewer, x: int, y: int) -> bool:
         if not self.window.ctrl:
             return False
-        targets = self.window.display_picture_names
-        if "Segmentation" not in targets or "Position" not in targets:
+        # "Segmentation" is a uvec4 target, so display_picture_names does not list it
+        try:
+            segmentation = self.window.get_picture_pixel("Segmentation", x, y)
+            camera_position = self.window.get_picture_pixel("Position", x, y)
+        except (RuntimeError, IndexError):
+            # a pack that renders no segmentation or position target cannot be picked
             return False
-        segmentation = self.window.get_picture_pixel("Segmentation", x, y)
         entity = self.find_entity_by_id(segmentation[1], segmentation[2])
         if entity is None:
             return False
-        camera_position = self.window.get_picture_pixel("Position", x, y)
         if not np.all(np.isfinite(camera_position)) or camera_position[3] >= 1:
             return False
         camera_point = np.append(camera_position[:3], 1.0)
@@ -475,13 +477,16 @@ class ControlWindow(Plugin):
 
     def _handle_click(self):
         if self.window.mouse_click(0):
-            if "Segmentation" not in self.window.display_picture_names:
-                return
             mx, my = self.window.mouse_position
             ww, wh = self.window.size
             if mx < 0 or my < 0 or mx >= ww or my >= wh:
                 return
-            tw, th = self.window.get_picture_size("Segmentation")
+            # "Segmentation" is a uvec4 target, so display_picture_names does not list it
+            try:
+                tw, th = self.window.get_picture_size("Segmentation")
+            except (RuntimeError, IndexError):
+                # a pack that renders no segmentation target cannot be picked
+                return
             mx = mx * tw / ww
             my = my * th / wh
 

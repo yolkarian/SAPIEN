@@ -172,6 +172,9 @@ public:
 
 private:
   svulkan2::scene::Camera *getCamera();
+  /** validate `value` against the window's RenderConfig, then apply it to the renderer and
+   *  record it in the config; nothing changes when the pack rejects it */
+  void setCameraParameter(std::string const &name, PackValue value);
 
   std::shared_ptr<SapienRenderEngine> mEngine;
   std::shared_ptr<Device> mDevice;
