@@ -59,8 +59,8 @@ static_assert(sizeof(GpuParallelogramLight) == 64);
 /** The lights of one or more scenes in the shader layout.
  *
  *  Within each kind the lights that cast shadows come first, in scene order, so a
- *  rasterization renderer pairs light i with shadow map i; textured lights always cast shadows
- *  and follow the plain spot lights in `spot`. */
+ *  rasterization renderer pairs light i with shadow map i; textured lights follow the plain spot
+ *  lights in `spot` and always have a shadow-map slot, whose sampling `shadowEnabled` gates. */
 struct LightTable {
   std::vector<GpuPointLight> point;
   std::vector<GpuDirectionalLight> directional;
