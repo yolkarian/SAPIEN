@@ -948,8 +948,9 @@ no per-camera renderer: add its cameras to one RenderCameraGroup.)doc")
             }
             config.setPictureFormats(parsed);
           },
-          "Render target name -> image format string, e.g. {'Color': "
-          "'r8g8b8a8unorm'}. Ray tracing packs do not support it.")
+          "Render target name -> image format string, e.g. {'Color': 'r8g8b8a8unorm'}. Supported "
+          "by rasterization and rt_batch packs; standalone ray tracing packs reject non-empty "
+          "maps.")
       .def("copy", [](RenderConfig const &config) { return RenderConfig(config); })
       .def("__eq__",
            [](RenderConfig const &config, py::object const &other) {

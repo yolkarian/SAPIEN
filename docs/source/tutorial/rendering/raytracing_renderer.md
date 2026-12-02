@@ -103,13 +103,16 @@ camera.
   map changes. Its radiance is no longer clamped to 100, so bright HDR maps light the scene
   at their real strength.
 - **Emissive meshes.** Their triangles are sampled in proportion to area times emitted
-  luminance, at the mesh's current pose, so moving an emitter needs no rebuild. Meshes with
-  an emission texture, or whose emission a coat, fuzz or base-colour alpha below 1 alters on
-  the way out, are left to BSDF sampling.
+  luminance, at the mesh's current pose, so moving an emitter needs no rebuild. Meshes whose
+  visible emission is not the raw radiance are left to BSDF sampling: an emission texture, a
+  base-colour texture (it may carry alpha), a coat or fuzz (both dim it), base-colour alpha
+  below 1, or a body with `transparency`.
 - **Shadows.** A shadow ray crossing a surface keeps the part the surface lets through: the
   part its base-colour alpha and the object's `transparency` leave uncovered, plus the
   covered part's `transmission`, tinted by `transmission_color` or, for an imported glTF
-  material with `KHR_materials_transmission`, by its base colour texture. A sheer or
+  material with `KHR_materials_transmission`, by its whole base colour (texture included).
+  The tint is taken once, where light enters a body; a thin-walled sheet takes it on each
+  face. A sheer or
   transmissive occluder casts a lighter, possibly coloured shadow; point clouds block light.
   Set `body.cast_shadow = False` on a `RenderBodyComponent` to make shadow rays and shadow
   maps ignore an object (in both ray tracing and rasterization). It stays visible, also in
@@ -138,7 +141,7 @@ pack outputs:
 | Picture | Format | Meaning |
 |---|---|---|
 | `Depth` | `r32f` `(H, W)` | Linear depth along the camera view axis in metres (`0` on sky); matches `rt_batch`. |
-| `MotionVector` | `rg32f` `(H, W, 2)` | Screen-space pixel displacement `(dx, dy)` (`curr - prev`, `+x` right, `+y` down) for moving objects, moving cameras and rotating sky. |
+| `MotionVector` | `rg32f` `(H, W, 2)` | Screen-space pixel displacement `(dx, dy)` (`curr - prev`, `+x` right, `+y` down) for moving objects, moving cameras and rotating sky. `0` on the first frame of a camera, even if it moved between `gpu_init()` and the first `update_render()`, and on the first frame of an object or camera added mid-run, and after an idle `update_render()`. Grouped GPU-posed bodies and cameras report motion since the previous frame. |
 | `Emission` | `rgba32f` `(H, W, 4)` | Primary-hit self-emission and sky background, accumulated over frames. |
 | `DiffuseDirect`, `SpecularDirect` | `rgba32f` `(H, W, 4)` | Direct lighting split into the base diffuse lobe and the specular/coat/fuzz/transmission lobes (`C D L` / `C S L`), accumulated over frames. |
 | `DiffuseIndirect`, `SpecularIndirect` | `rgba32f` `(H, W, 4)` | Multi-bounce indirect lighting split by the primary surface lobe (`C D [DS]+ L` / `C S [DS]+ L`), accumulated over frames. |
@@ -180,17 +183,20 @@ and shading.
 `base_color`'s alpha channel is geometry coverage, not transparency, and
 `alpha_mode` decides what it means: `"blend"` is the default for materials created
 in Python/C++, `"opaque"` ignores alpha (and is what an imported glTF OPAQUE
-material gets), `"mask"` cuts the surface out below `alpha_cutoff`, and
-`"blend"` keeps it as a stochastic coverage. A texture's alpha follows the same
+material gets), and `"mask"` cuts the surface out below `alpha_cutoff`. The ray
+tracers draw `"blend"` coverage per ray, deterministically from the pixel, sample
+and triangle, so a frame repeats exactly. A texture's alpha follows the same
 mode. Glass is made with `transmission`, and `transmission_color` with
 `transmission_depth` tints light over distance. An imported glTF material with
 `KHR_materials_transmission` is tinted by its whole base colour, texture included,
 following the extension; `transmission_color` and its depth still describe a
 volume's attenuation. `two_sided` (glTF `doubleSided`)
 makes the ray tracers show a mesh's back faces and lets them cast shadows from
-both faces; a one-sided mesh is invisible from its back face for both path and
-shadow rays, so a sheet that should cast shadows from either side must be
-two-sided. `specular_weight` scales the
+both faces; the back face of an opaque one-sided mesh is invisible to path and
+shadow rays alike, whatever the face's coverage, so a sheet that should cast
+shadows from either side must be two-sided. Transmission is tinted once, where
+light enters a body; a closed body adds no tint where the light leaves even when
+it is two-sided, and a thin-walled sheet tints on each face. `specular_weight` scales the
 normal-incidence reflectance of `ior`; the removed `specular` parameter s is
 `2*s` here at `ior=1.5` for dielectrics, while metals keep `specular_weight=1`
 (their reflectance is `base_color` scaled by `specular_weight`, at most 1).
@@ -433,12 +439,16 @@ The `shadows` bool variant defines `SHADOWS`: one hard shadow ray per light for 
 first `maxShadowLights` (default 4) lights facing the surface point, in the order
 point, directional, spot, parallelogram; later lights are unshadowed. Shadow rays
 follow the same coverage semantics as primary rays (base-colour alpha multiplied
-by the body's `visibility` / `1 - object.transparency`): OPAQUE blocks unless
-`visibility < 1`, a MASK cut-out passes, and a BLEND (or partially visible)
-surface passes the uncovered fraction
-(drawn deterministically per pixel, sample and triangle, so a frame repeats exactly).
-Transmission is not modelled: a covered surface blocks a batch shadow ray from either
-side. The `spp`
+by the body's `visibility` / `1 - object.transparency`): OPAQUE blocks unless the
+body's `visibility` is below 1, a MASK cut-out passes, and a BLEND (or partially
+visible) surface passes the uncovered fraction. Each shape decides for itself —
+stacked shapes of one body draw independent decisions — and the camera and shadow
+rays draw independent decisions from the same fixed hash of pixel, sample,
+triangle and shape, so a frame repeats exactly. A covered front face blocks, and so
+do both faces of a two-sided or thin-walled material; the back face of an opaque
+one-sided material is ignored, exactly as the camera ray ignores it. Transmission is
+not modelled. Points are spheres: a point does not shadow itself and casts a round
+shadow. The `spp`
 uniform (default 1, 1..32) supersamples the primary ray with a fixed Halton pattern:
 deterministic, no random numbers, no accumulation or denoiser. Parallelogram lights
 are sampled at their centre with a hard shadow.
