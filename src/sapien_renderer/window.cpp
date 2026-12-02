@@ -327,6 +327,7 @@ void SapienRendererWindow::rebuildRenderScene() {
                                                 mEngine->getRenderSystems(mContext));
   mRenderScene = RenderSceneResolver::build(mRenderSystems);
   mRenderSceneVersions.clear();
+  mDrawnRenderVersions.clear();
   for (auto const &system : mRenderSystems) {
     mRenderSceneVersions.push_back(system->getScene()->getVersion());
   }
@@ -690,14 +691,25 @@ void SapienRendererWindow::render(std::string const &targetName,
   // the world matrices up to date here, or those helpers render at their old pose until the
   // simulation runs again. A SceneGroup's own root holds none of its member scenes' nodes, so each
   // member scene updates its own tree.
+  //
+  // A change takes two passes: one computes the new pose, one more after a frame showed it lets
+  // the previous matrices catch up, so later frames report no motion. A stepping loop runs that
+  // second pass in its next updateRender(). Only a paused loop, where nothing advanced the scene
+  // since this window drew it, needs it here; running it in a stepping loop would erase the motion
+  // of the frame the step's cameras have yet to draw.
+  auto updateModelMatrices = [&](svulkan2::scene::Scene &scene) {
+    auto drawn = mDrawnRenderVersions.find(&scene);
+    bool paused = drawn != mDrawnRenderVersions.end() && drawn->second == scene.getRenderVersion();
+    if (scene.isModelMatrixUpdatePending() || (paused && scene.isModelMatrixSettling())) {
+      scene.updateModelMatrices();
+    }
+  };
   for (auto const &system : mRenderSystems) {
-    if (auto scene = system->getScene(); scene && scene->isModelMatrixUpdatePending()) {
-      scene->updateModelMatrices();
+    if (auto scene = system->getScene()) {
+      updateModelMatrices(*scene);
     }
   }
-  if (mRenderScene->isModelMatrixUpdatePending()) {
-    mRenderScene->updateModelMatrices();
-  }
+  updateModelMatrices(*mRenderScene);
   if (mRequiresRebuild) {
     rebuild();
   }
@@ -738,6 +750,12 @@ void SapienRendererWindow::render(std::string const &targetName,
                               {vk::PipelineStageFlagBits::eColorAttachmentOutput},
                               {mSceneRenderSemaphore.get()}, {});
   }
+  for (auto const &system : mRenderSystems) {
+    if (auto scene = system->getScene()) {
+      mDrawnRenderVersions[scene.get()] = scene->getRenderVersion();
+    }
+  }
+  mDrawnRenderVersions[mRenderScene.get()] = mRenderScene->getRenderVersion();
 
   try {
     mWindow->presentFrameWithImgui(mSceneRenderSemaphore.get(), mSceneRenderFence.get());
