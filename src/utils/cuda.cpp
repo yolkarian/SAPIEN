@@ -113,16 +113,18 @@ int getCudaCurrentDevice() {
 }
 
 int getCudaPtrDevice(void *ptr) {
-  // With no context current on this thread, as on one that only entered SAPIEN's driver-API
-  // scopes, the runtime reports every device pointer as unregistered: query from the current
-  // device's primary context.
-  CudaDeviceScope scope(getCudaCurrentDevice());
-  cudaPointerAttributes attr{};
-  checkCudaErrors(cudaPointerGetAttributes(&attr, ptr));
-  if (!attr.devicePointer) {
+  // The driver reads the owning device from the unified address space without a current context.
+  // cudaPointerGetAttributes needs one: on a thread that only entered SAPIEN's driver-API scopes
+  // it called every pointer unregistered, and entering the current device's primary context for
+  // it created and retained cuda:0's context in processes that use another device.
+  int device = -1;
+  CUresult result = CudaLib::Get().cuPointerGetAttribute(
+      &device, CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL, reinterpret_cast<CUdeviceptr>(ptr));
+  if (result == CUDA_ERROR_INVALID_VALUE) {
     throw std::runtime_error("invalid cuda pointer");
   }
-  return attr.device;
+  checkCudaDriverErrors(result);
+  return device;
 }
 
 void cudaStreamWaitStream(int cudaId, uintptr_t consumer, uintptr_t producer) {
