@@ -480,22 +480,117 @@ class EmissiveMeshLighting(unittest.TestCase):
                 front[mode], front["bsdf"], delta=0.06 * front["bsdf"], msg=str(front)
             )
 
+    def test_a_single_sided_emitter_hit_from_behind_keeps_its_mis_weight_one(self) -> None:
+        """An emissive mesh with a transmission texture is single-sided in the light-sampling
+        table, which only samples its front side (`-dot(cr, L)`). Its material transmits, so
+        path rays do reach its back face. The light-sampling pdf of such a hit must be 0: NEE
+        weights it by 0 and drops light it can never sample, so a floor lit by the back of a
+        transmissive emitter went black in nee while bsdf still found the light."""
+        # above the camera, its front (+z) facing up: light sampling, which starts from the
+        # floor below, can never reach its back face, and it never enters the picture
+        vertices = np.array(
+            [[-2.0, -2.0, 5.0], [2.0, -2.0, 5.0], [2.0, 2.0, 5.0], [-2.0, 2.0, 5.0]], np.float32
+        )
+        triangles = np.array([[0, 1, 2], [0, 2, 3]], np.uint32)
+
+        def floor_mean(mode: str) -> float:
+            with sapien.Scene() as scene:
+                scene.set_ambient_light([0.0, 0.0, 0.0])
+                scene.add_ground(
+                    0.0,
+                    render_material=sapien.render.RenderMaterial(
+                        base_color=[1, 1, 1, 1], specular_weight=0.0, roughness=1.0
+                    ),
+                )
+                material = sapien.render.RenderMaterial(
+                    emission=[10.0, 10.0, 10.0, 1.0], base_color=[0, 0, 0, 1], transmission=1.0
+                )
+                # the transmission texture alone keeps this mesh out of the two-sided emitter
+                # entries, while its white texel keeps the back face visible to path rays
+                material.transmission_texture = sapien.render.RenderTexture2D(
+                    np.ones((1, 1), np.float32), "R32Sfloat"
+                )
+                body = sapien.render.RenderBodyComponent()
+                body.attach(
+                    sapien.render.RenderShapeTriangleMesh(
+                        vertices,
+                        triangles,
+                        np.zeros((0, 3), np.float32),
+                        np.zeros((0, 2), np.float32),
+                        material,
+                    )
+                )
+                emitter = sapien.Entity()
+                emitter.add_component(body)
+                scene.add_entity(emitter)
+                camera = scene.add_camera(
+                    "camera", SIZE, SIZE, 0.6, 0.1, 20.0,
+                    render_config=config(mode, spp=64, depth=1),
+                )
+                camera.entity.pose = sapien.Pose(
+                    [0.0, 0.0, 3.0], [0.7071068, 0.0, 0.7071068, 0.0]
+                )
+                return float(render(scene, camera, 8).mean())
+
+        means = {mode: floor_mean(mode) for mode in ("mis", "nee", "bsdf")}
+        self.assertGreater(means["bsdf"], 0.05, str(means))
+        # light sampling can never produce this hit, so all three take the same path
+        for mode in ("mis", "nee"):
+            self.assertAlmostEqual(
+                means[mode], means["bsdf"], delta=0.03 * means["bsdf"], msg=str(means)
+            )
+
 
 class Shadows(unittest.TestCase):
     """Direct light (maxDepth 0) on a white floor beside an occluder: the camera looks straight
     down at the occluder's shadow, the light comes in at 45 degrees from -x."""
 
-    def shadow(self, material: sapien.render.RenderMaterial | None, cloud: bool = False) -> np.ndarray:
-        """Mean RGB radiance of the floor at the shadow centre."""
+    def shadow(
+        self,
+        material: sapien.render.RenderMaterial | None,
+        cloud: bool = False,
+        sheet: bool = False,
+        visibility: float = 1.0,
+        sheet_faces_light: bool = True,
+    ) -> np.ndarray:
+        """Mean RGB radiance of the floor at the shadow centre. The occluder is a closed box at
+        45 degrees from the light, or with `sheet` an open quad in the shadow's plane whose front
+        faces the light unless `sheet_faces_light` is false, so that a shadow ray leaving the
+        floor toward the light meets its back face."""
         with sapien.Scene() as scene:
             scene.set_ambient_light([0.0, 0.0, 0.0])
             scene.add_ground(0.0, render_material=sapien.render.RenderMaterial(
                 base_color=[1, 1, 1, 1], specular_weight=0.0, roughness=1.0))
             scene.add_directional_light([0.7071068, 0.0, -0.7071068], [2.0, 2.0, 2.0])
-            if material is not None:  # its shadow is centred on the origin
+            if material is not None and not sheet:  # its shadow is centred on the origin
                 builder = scene.create_actor_builder()
                 builder.add_box_visual(half_size=[0.4, 0.4, 0.02], material=material)
                 builder.build_kinematic().set_pose(sapien.Pose([-0.5, 0.0, 0.5]))
+            if material is not None and sheet:
+                # The light travels toward +x, so at z = 0.5 it carries the quad half a metre the
+                # same way: its shadow covers x in [-0.6, 0.2] at the floor, where the camera looks.
+                vertices = np.array(
+                    [[-1.1, -0.4, 0.5], [-0.3, -0.4, 0.5], [-0.3, 0.4, 0.5], [-1.1, 0.4, 0.5]],
+                    np.float32,
+                )
+                # (0, 1, 2) is counter-clockwise seen from +z: its normal points at the light
+                triangles = (
+                    [[0, 1, 2], [0, 2, 3]] if sheet_faces_light else [[0, 2, 1], [0, 3, 2]]
+                )
+                body = sapien.render.RenderBodyComponent()
+                body.attach(
+                    sapien.render.RenderShapeTriangleMesh(
+                        vertices,
+                        np.array(triangles, np.uint32),
+                        np.zeros((0, 3), np.float32),
+                        np.zeros((0, 2), np.float32),
+                        material,
+                    )
+                )
+                entity = sapien.Entity()
+                entity.add_component(body)
+                scene.add_entity(entity)
+                body.visibility = visibility
             if cloud:
                 points = sapien.render.RenderPointCloudComponent(1)
                 points.set_vertices(np.array([[-0.5, 0.0, 0.5]], np.float32))
@@ -515,14 +610,61 @@ class Shadows(unittest.TestCase):
         self.assertGreater(float(lit.mean()), 0.1)
         opaque = self.shadow(sapien.render.RenderMaterial(base_color=[1, 1, 1, 1]))
         np.testing.assert_allclose(opaque, 0.0, atol=1e-3 * float(lit.mean()))
-        # each of the box's two faces covers 0.25: 0.75 * 0.75 of the light gets through
+        # A base-colour alpha of 0.25 is the coverage of each face of this closed box. Only the
+        # front face counts: the far one is the back face of a one-sided material, which path
+        # and shadow rays both skip, so a quarter of the light gets through.
         sheer = self.shadow(sapien.render.RenderMaterial(base_color=[1, 1, 1, 0.25]))
-        np.testing.assert_allclose(sheer / lit, 0.75 * 0.75, atol=0.01)
+        np.testing.assert_allclose(sheer / lit, 0.75, atol=0.01)
         # a clear red filter passes red only: transmission_color tints light entering the body
         filter_material = sapien.render.RenderMaterial(base_color=[1, 1, 1, 1], transmission=1.0)
         filter_material.transmission_color = [1.0, 0.0, 0.0]
         red = self.shadow(filter_material)
         np.testing.assert_allclose(red / lit, [1.0, 0.0, 0.0], atol=0.01)
+
+    def test_a_two_sided_body_tints_its_shadow_once(self) -> None:
+        """The shadow ray crossing a closed transmissive body tints the light once, where it
+        enters: openpbrSurface treats a hit inside a body as interior whether twoSided is set or
+        not. Tinting the exit face as well squared a 0.5 transmission colour into 0.25 in every
+        shadow of a two-sided glTF volume body (Blender exports doubleSided: true), so the
+        shadow was darker than what the camera sees through the body."""
+        def tinted(two_sided: bool) -> np.ndarray:
+            material = sapien.render.RenderMaterial(base_color=[1, 1, 1, 1], transmission=1.0,
+                                                    roughness=0.0)
+            material.transmission_color = [0.5, 1.0, 1.0]
+            material.two_sided = two_sided
+            return self.shadow(material)
+
+        lit = self.shadow(None)
+        one_sided = tinted(False)
+        np.testing.assert_allclose(one_sided / lit, [0.5, 1.0, 1.0], atol=0.03)
+        two_sided = tinted(True)
+        np.testing.assert_allclose(two_sided, one_sided, atol=0.02 * float(lit.mean()))
+
+    def test_a_one_sided_back_face_with_partial_coverage_casts_no_shadow(self) -> None:
+        """An open one-sided quad in the shadow's plane, its front toward the light: the shadow
+        ray meets its back face wherever the quad is covered. That face is skipped whole, so
+        neither the quad's own base colour alpha nor its body's visibility may darken the floor.
+        Blocking the covered part instead made a sheet of coverage c cast a shadow of c -- 0.99
+        out of an almost invisible one."""
+        lit = self.shadow(None)
+        self.assertGreater(float(lit.mean()), 0.1)
+        # alpha 0.75, or a visibility of 0.25, covers three quarters of the face
+        for alpha, visibility in ((1.0, 1.0), (0.75, 1.0), (1.0, 0.25)):
+            with self.subTest(alpha=alpha, visibility=visibility):
+                material = sapien.render.RenderMaterial(base_color=[1, 1, 1, alpha])
+                sheet = self.shadow(material, sheet=True, visibility=visibility)
+                np.testing.assert_allclose(sheet, lit, atol=0.05 * float(lit.mean()))
+
+    def test_a_two_sided_sheet_in_the_shadow_plane_still_blocks(self) -> None:
+        """Control for the test above: the same quad, two-sided, blocks the light from either
+        winding. Without it a sheet that missed the shadow entirely would pass the test above."""
+        material = sapien.render.RenderMaterial(base_color=[1, 1, 1, 1])
+        material.two_sided = True
+        lit = self.shadow(None)
+        for faces_light in (True, False):
+            with self.subTest(faces_light=faces_light):
+                blocked = self.shadow(material, sheet=True, sheet_faces_light=faces_light)
+                self.assertLess(float(blocked.mean()), 0.05 * float(lit.mean()))
 
     def test_point_clouds_cast_shadows(self) -> None:
         """Point sets are opaque geometry, which never runs any-hit: the shadow ray must still
