@@ -757,6 +757,11 @@ void Renderer::recordRenderPasses() {
 }
 
 void Renderer::prepareRender(scene::Camera &camera) {
+  // The per-camera command buffers reset below may still be executing: a member camera of a
+  // raster group reaches this function through its own take_picture(), whose submission neither
+  // the group nor the caller's semaphores wait for.
+  drainPerCameraSubmission();
+
   if (mLastVersion != mScene->getVersion()) {
     logger::info("Scene updated");
     mRequiresRecord = true;
@@ -934,6 +939,11 @@ void Renderer::prepareRender(scene::Camera &camera) {
   }
 
   if (mRequiresRecord) {
+    // A grouped member's own take_picture() runs this function through render() and clears the
+    // dirty flags read by prepareGroupedFrame(), which would then resubmit a command buffer
+    // recorded against the previous descriptor sets, pass graph, and images. The group consumes
+    // this latch; it clears it again after its own prepareRender().
+    mGroupRecordPending = mGroupedSingleSubmit;
     prepareObjects();
 
     recordUpload();
@@ -982,6 +992,14 @@ void Renderer::prepareRender(scene::Camera &camera) {
     mRenderTargets.at(name)->getImage().setCurrentLayout(vk::ImageLayout::eTransferSrcOptimal);
     target->getImage().setCurrentLayout(mRenderTargetFinalLayouts[name]);
   }
+}
+
+void Renderer::drainPerCameraSubmission() {
+  if (!mPerCameraSubmissionInFlight) {
+    return;
+  }
+  mContext->waitIdle();
+  mPerCameraSubmissionInFlight = false;
 }
 
 void Renderer::writeCameraBufferCpu(scene::Camera &camera) {
@@ -1093,8 +1111,15 @@ bool Renderer::prepareGroupedFrame(scene::Camera &camera) {
   if (!mScene) {
     throw std::runtime_error("setScene must be called before rendering");
   }
-  bool needsPrepare = mRequiresRebuild || mSpecializationConstantsChanged || mRequiresRecord ||
-                      !mShaderPackInstance || mLastVersion != mScene->getVersion() ||
+  // A member camera's own take_picture() ran prepareRender() outside the group: it recorded or
+  // rebuilt against state this group's command buffer predates, and cleared the dirty flags that
+  // are checked below. Its submission also may not have finished when the group's next frame
+  // overwrites the same render targets.
+  drainPerCameraSubmission();
+  bool memberRecorded = mGroupRecordPending;
+  bool needsPrepare = memberRecorded || mRequiresRebuild || mSpecializationConstantsChanged ||
+                      mRequiresRecord || !mShaderPackInstance ||
+                      mLastVersion != mScene->getVersion() ||
                       mEnvironmentMap != mScene->getEnvironmentMap();
   if (!needsPrepare && mGPUSceneSet &&
       mLastMaterialVersion != resource::SVMetallicMaterial::getGlobalVersion()) {
@@ -1107,6 +1132,8 @@ bool Renderer::prepareGroupedFrame(scene::Camera &camera) {
     return false;
   }
   prepareRender(camera);
+  // the group records the command buffer next; nothing is stale until a member records again
+  mGroupRecordPending = false;
   return true;
 }
 
@@ -1162,6 +1189,7 @@ void Renderer::render(scene::Camera &camera, std::vector<vk::Semaphore> const &w
     mContext->getQueue().submit(mRenderCommandBuffer.get(), waitSemaphores, waitStages,
                                 signalSemaphores, fence);
   }
+  mPerCameraSubmissionInFlight = mGroupedSingleSubmit;
 }
 
 void Renderer::render(
@@ -1205,6 +1233,7 @@ void Renderer::render(
     mContext->getQueue().submit(mRenderCommandBuffer.get(), waitSemaphores, waitStageMasks,
                                 waitValues, signalSemaphores, signalValues, {});
   }
+  mPerCameraSubmissionInFlight = mGroupedSingleSubmit;
 }
 
 std::vector<std::string> Renderer::getDisplayTargetNames() const {
