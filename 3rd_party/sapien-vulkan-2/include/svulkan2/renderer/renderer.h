@@ -273,8 +273,13 @@ public:
    *  `targets` (empty restores every target of the shader pack). */
   void setRequestedTargets(std::vector<std::string> const &targets);
   /** Skip recording per-camera shadow/render command buffers when a group records them into one
-   *  shared command buffer instead. */
-  void setGroupedSingleSubmit(bool enable) { mGroupedSingleSubmit = enable; }
+   *  shared command buffer instead. Leaving the group drops a record its members never saw. */
+  void setGroupedSingleSubmit(bool enable) {
+    mGroupedSingleSubmit = enable;
+    if (!enable) {
+      mGroupRecordPending = false;
+    }
+  }
 
   /** Steady-state grouped frame check: refreshes material buffers in place and runs
    *  prepareRender() only when scene/pipeline/descriptor state changed. Returns true when any
@@ -350,9 +355,19 @@ private:
   void recordShadows();
   void recordRenderPasses();
   bool shouldRenderShadows(bool &wantsPointShadow) const;
+  // A member camera's own take_picture() submits without any group wait; wait once for it before
+  // the reallocation and rewrites that reuse what it reads.
+  void drainPerCameraSubmission();
 
   bool mExternalTransformUpdates{false};
   bool mGroupedSingleSubmit{false};
+  // A grouped member's prepareRender() may run outside the group (camera.take_picture() calls
+  // render() -> prepareRender()), which clears the dirty flags the group reads. The group
+  // consumes this latch to learn that its recorded command buffer went stale.
+  bool mGroupRecordPending{false};
+  // Set by render() when it submits as a group member; drained before the next per-camera
+  // re-record, which no group wait covers.
+  bool mPerCameraSubmissionInFlight{false};
 
   // load and uplaod required resources
   void prepareRender(scene::Camera &camera);

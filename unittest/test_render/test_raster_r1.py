@@ -86,20 +86,25 @@ class RasterR1Test(unittest.TestCase):
 
         scene0, _ = _build_scene([0.85, 0.25, 0.2, 1.0], [0.1, -0.2, 0.35])
         scene1, _ = _build_scene([0.2, 0.75, 0.3, 1.0], [-0.1, 0.3, 0.45])
+        # The references render in their own copies of the scenes. Shadow maps are owned by the
+        # scene, so a reference sharing scene0/scene1 would fill the maps the group then samples
+        # and the comparison would hold even if the group drew no shadows at all.
+        ref_scene0, _ = _build_scene([0.85, 0.25, 0.2, 1.0], [0.1, -0.2, 0.35])
+        ref_scene1, _ = _build_scene([0.2, 0.75, 0.3, 1.0], [-0.1, 0.3, 0.45])
         pose_a = _look_at_pose([-2.4, -1.2, 1.5], [0.2, 0.0, 0.35])
         pose_b = _look_at_pose([-2.2, 1.4, 1.3], [0.2, 0.0, 0.35])
 
         # Reference standalone renders (separate cameras with identical poses)
         ref_cams = [
-            scene0.add_camera("ref0a", 96, 72, 1.0, 0.1, 20.0, render_config=cfg),
-            scene0.add_camera("ref0b", 96, 72, 1.0, 0.1, 20.0, render_config=cfg),
-            scene1.add_camera("ref1a", 96, 72, 1.0, 0.1, 20.0, render_config=cfg),
+            ref_scene0.add_camera("ref0a", 96, 72, 1.0, 0.1, 20.0, render_config=cfg),
+            ref_scene0.add_camera("ref0b", 96, 72, 1.0, 0.1, 20.0, render_config=cfg),
+            ref_scene1.add_camera("ref1a", 96, 72, 1.0, 0.1, 20.0, render_config=cfg),
         ]
         ref_cams[0].entity.pose = pose_a
         ref_cams[1].entity.pose = pose_b
         ref_cams[2].entity.pose = pose_a
-        scene0.update_render()
-        scene1.update_render()
+        ref_scene0.update_render()
+        ref_scene1.update_render()
         refs = []
         for rc in ref_cams:
             rc.take_picture()
@@ -135,20 +140,26 @@ class RasterR1Test(unittest.TestCase):
             rsg.close()
             scene0.close()
             scene1.close()
+            ref_scene0.close()
+            ref_scene1.close()
 
     def test_target_and_pass_trimming_parity_and_vram(self) -> None:
         """Trimming drops unreferenced targets/passes while preserving exact output parity."""
         scene, _ = _build_scene([0.8, 0.3, 0.25, 1.0], [0.0, 0.0, 0.35])
+        # The baselines render in their own copy of the scene: shadow maps belong to the scene,
+        # so baselines captured in `scene` would fill the maps the grouped cameras compare
+        # against and hide a group that never draws shadows.
+        ref_scene, _ = _build_scene([0.8, 0.3, 0.25, 1.0], [0.0, 0.0, 0.35])
         pose = _look_at_pose([-2.2, -1.0, 1.4], [0.1, 0.0, 0.35])
 
         # Capture full standalone baselines for both default and minimal packs
         def_cfg = sapien.render.RenderConfig("default")
         min_cfg = sapien.render.RenderConfig("minimal")
-        ref_def = scene.add_camera("ref_def", 80, 64, 1.0, 0.1, 20.0, render_config=def_cfg)
-        ref_min = scene.add_camera("ref_min", 80, 64, 1.0, 0.1, 20.0, render_config=min_cfg)
+        ref_def = ref_scene.add_camera("ref_def", 80, 64, 1.0, 0.1, 20.0, render_config=def_cfg)
+        ref_min = ref_scene.add_camera("ref_min", 80, 64, 1.0, 0.1, 20.0, render_config=min_cfg)
         ref_def.entity.pose = pose
         ref_min.entity.pose = pose
-        scene.update_render()
+        ref_scene.update_render()
         ref_def.take_picture()
         ref_min.take_picture()
         full_def_names = set(ref_def.get_picture_names())
@@ -238,11 +249,20 @@ class RasterR1Test(unittest.TestCase):
                     rsg.close()
         finally:
             scene.close()
+            ref_scene.close()
 
         # Verify real VRAM savings across 64 256x256 cameras: measure trimmed ["Albedo"] first,
         # then full targets (so VMA cannot hide the full group's allocation inside a prior pool).
         n_cams = 64
         vram_scene, _ = _build_scene([0.7, 0.4, 0.2, 1.0], [0.0, 0.0, 0.35], with_transparent=False)
+
+        def export_mib(names: list[str]) -> float:
+            # Every exported target is one group-wide CUDA buffer of n_cams * 256x256 pixels, and
+            # each default-pack output is a 16 B/px vec4/uvec4. mem_get_info() sees those buffers
+            # too, so they must be removed from both measurements or the check would pass even
+            # if trimming allocated nothing.
+            return n_cams * 256 * 256 * 16 * len(names) / (1024 * 1024)
+
         cams_trim = [
             vram_scene.add_camera(f"vt_{i}", 256, 256, 1.0, 0.1, 20.0, render_config=def_cfg)
             for i in range(n_cams)
@@ -297,14 +317,109 @@ class RasterR1Test(unittest.TestCase):
             rsg_full.close()
             vram_scene.close()
 
-        # 64 x 256x256 x ~15 extra 16B/px targets is ~1000 MiB (plus exported CUDA buffers).
-        # Even accounting for VMA block rounding, the full group must allocate far more VRAM.
-        self.assertGreater(
-            used_full_mib - used_trim_mib,
-            200.0,
-            f"expected >=200 MiB VRAM savings, got trim={used_trim_mib:.1f} MiB vs "
-            f"full={used_full_mib:.1f} MiB",
+        # 64 x 256x256 x ~14 extra 16B/px targets is ~900 MiB of render targets. Even accounting
+        # for VMA block rounding, the full group must allocate far more renderer VRAM once the
+        # CUDA export buffers are removed from both measurement sides.
+        saved_mib = (used_full_mib - export_mib(all_targets)) - (
+            used_trim_mib - export_mib(["Albedo"])
         )
+        self.assertGreater(
+            saved_mib,
+            200.0,
+            f"expected >=200 MiB render-target VRAM savings, got {saved_mib:.1f} MiB "
+            f"(trim={used_trim_mib:.1f} MiB, full={used_full_mib:.1f} MiB, exports excluded)",
+        )
+
+    def test_member_take_picture_forces_group_rerecord(self) -> None:
+        """A member camera's own take_picture() records this renderer and clears the dirty flags
+        the group consults; the group must still re-record. The new material state rewrites
+        textures[] of the scene descriptor set and moves the box from the opaque pass to the
+        blending one, so reusing the recorded buffer drops the box instead of blending it."""
+        cfg = sapien.render.RenderConfig("default")
+        targets = ("Color", "Lighting", "Albedo")
+        box_pos = [0.0, 0.0, 0.35]
+        pose = _look_at_pose([-2.2, -1.0, 1.4], [0.1, 0.0, 0.35])
+
+        def build() -> tuple[sapien.Scene, sapien.render.RenderMaterial]:
+            scene, box = _build_scene([0.85, 0.3, 0.2, 1.0], box_pos, with_transparent=False)
+            body = box.find_component_by_type(sapien.render.RenderBodyComponent)
+            return scene, body.render_shapes[0].material
+
+        # A blue base colour texture whose alpha keeps the blended coverage at the base alpha.
+        pixels = np.zeros((2, 2, 4), np.uint8)
+        pixels[:] = [30, 60, 230, 255]
+        texture = sapien.render.RenderTexture2D(pixels, "R8G8B8A8Unorm")
+        # an alpha below one moves the box from the opaque G-buffer pass to the blending one
+        blended_color = [0.85, 0.3, 0.2, 0.45]
+
+        def new_material(material: sapien.render.RenderMaterial) -> None:
+            material.base_color = blended_color
+            material.set_base_color_texture(texture)
+
+        def reference() -> dict[str, np.ndarray]:
+            # The reference renders in its own copy of the scene: shadow maps belong to the
+            # scene, so a reference sharing `scene` would sample maps the group also fills.
+            ref_scene, ref_material = build()
+            try:
+                new_material(ref_material)
+                ref_cam = ref_scene.add_camera(
+                    "ref", 96, 72, 1.0, 0.1, 20.0, render_config=cfg
+                )
+                ref_cam.entity.pose = pose
+                ref_scene.update_render()
+                ref_cam.take_picture()
+                return {t: ref_cam.get_picture(t).copy() for t in targets}
+            finally:
+                ref_scene.close()
+
+        scene, material = build()
+        cam = scene.add_camera("cam", 96, 72, 1.0, 0.1, 20.0, render_config=cfg)
+        cam.entity.pose = pose
+        # Request every pack target so trimming cannot drop the blending pass the box moves into;
+        # the standalone reference renders the full pack.
+        pack_targets = cam.get_picture_names()
+
+        def grouped() -> dict[str, np.ndarray]:
+            rsg.update_render()
+            group.take_picture()
+            torch.cuda.synchronize()
+            pictures = {}
+            for t in targets:
+                view = torch.from_dlpack(group.get_picture_cuda(t))
+                pictures[t] = view.cpu().numpy()[0].copy()
+                del view
+            return pictures
+
+        rsg = sapien.render.RenderSystemGroup([scene.render_system])
+        group = rsg.create_camera_group([cam], pack_targets)
+        try:
+            rsg.gpu_init()
+            before = grouped()
+
+            new_material(material)
+            expected = reference()
+            self.assertGreater(
+                float(np.abs(expected["Color"] - before["Color"]).mean()),
+                0.01,
+                "the material change must be visible for the comparison to mean anything",
+            )
+
+            # Only the member's own capture runs next: the group still holds the command buffer
+            # it recorded before the edit, and no update_render() may re-record it first.
+            cam.take_picture()
+            group.take_picture()
+            torch.cuda.synchronize()
+            got = {}
+            for t in targets:
+                view = torch.from_dlpack(group.get_picture_cuda(t))
+                got[t] = view.cpu().numpy()[0].copy()
+                del view
+            for t in targets:
+                np.testing.assert_allclose(got[t], expected[t], atol=1e-4, rtol=1e-4)
+        finally:
+            gc.collect()
+            rsg.close()
+            scene.close()
 
     def test_cuda_poses_material_edits_and_property_rebuild(self) -> None:
         cfg = sapien.render.RenderConfig("default")
