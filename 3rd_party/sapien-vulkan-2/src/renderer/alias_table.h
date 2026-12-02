@@ -12,8 +12,10 @@
  *
  * `threshold` is the acceptance probability scaled by 2^32 (clamped to 2^32-1), so a bin that
  * is entirely its own has threshold 0xffffffff. `total` is the sum of the input weights; when
- * it is 0 the table has no positive weights and must not be sampled. Negative, NaN and
- * infinite weights are treated as zero.
+ * it is 0 the table has no positive weights and must not be sampled. When the sum exceeds the
+ * float32 range `total` is +inf: the entries are still valid, but a pdf derived from `total`
+ * would be 0, so callers must not light-sample with that table. Negative, NaN and infinite
+ * weights are treated as zero.
  *
  * Ownership: `entries` is allocated by sapien_alias_table_build and freed by
  * sapien_alias_table_free. Functions returning int return 0 on success; on failure they write
