@@ -28,8 +28,11 @@ void unpackVertex(uint index, uint geometryIndex, out vec3 position, out vec3 no
 #include "./shading.glsl"
 
 // Light-sampling pdf of the emissive triangle this ray hit, seen from the vertex the ray left;
-// 0 when the triangle is not in the emissive table. w0, w1, w2 are its world vertices.
-float hitEmissiveLightPdf(int instanceId, vec3 w0, vec3 w1, vec3 w2, vec3 worldPosition) {
+// 0 when light sampling could not have produced this hit: the triangle is not in the emissive
+// table, or it is a single-sided one hit from behind (estimateEmissiveTriangles samples only the
+// front side of those, and the table's emission.w marks them).
+float hitEmissiveLightPdf(int instanceId, vec3 w0, vec3 w1, vec3 w2, vec3 worldPosition,
+                          bool isInside) {
   if (emissiveCount <= 0 || emissiveBase.b[instanceId] < 0) {
     return 0.0;
   }
@@ -39,9 +42,15 @@ float hitEmissiveLightPdf(int instanceId, vec3 w0, vec3 w1, vec3 w2, vec3 worldP
   if (area2 <= 0.0 || cosL <= 1e-6) {
     return 0.0;
   }
+  uint index = uint(emissiveBase.b[instanceId] + gl_PrimitiveID);
+  // A single-sided emitter is only light-sampled from its front face, so a hit from behind has
+  // no light-sampling pdf at all. Returning a nonzero one made NEE weight that light by 0 and
+  // drop it, and made MIS dim light that BSDF sampling alone found correctly.
+  if (emissiveTriangles.t[index].emission.w <= 0.5 && isInside) {
+    return 0.0;
+  }
   vec3 d = worldPosition - ray.scatterOrigin;
-  return emissiveLightPdf(uint(emissiveBase.b[instanceId] + gl_PrimitiveID), dot(d, d), cosL,
-                          area2);
+  return emissiveLightPdf(index, dot(d, d), cosL, area2);
 }
 
 void main() {
@@ -165,7 +174,8 @@ void main() {
   float emissionWeight = bsdfHitWeight(
       ray.bsdfPdf, hitEmissiveLightPdf(instanceId, gl_ObjectToWorldEXT * vec4(p0, 1.0),
                                        gl_ObjectToWorldEXT * vec4(p1, 1.0),
-                                       gl_ObjectToWorldEXT * vec4(p2, 1.0), worldPosition));
+                                       gl_ObjectToWorldEXT * vec4(p2, 1.0), worldPosition,
+                                       isInside));
   ray.emission = emission * openpbrEmissionFactor(m, s.wo.z) * emissionWeight * absorbed;
   DirectLighting dl = estimateDirectSplit(s);
   ray.directDiffuse = dl.diffuse * absorbed;

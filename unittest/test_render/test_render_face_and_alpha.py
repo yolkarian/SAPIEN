@@ -93,7 +93,7 @@ class TestMirroredInstances(unittest.TestCase):
             camera.entity.pose = sapien.Pose([-3.0, 0.0, 1.0], [0.976, 0.0, 0.2164, 0.0])
             scene.update_render()
             camera.take_picture()
-            picture = camera.get_picture("HdrColor" if pack != "shadow_catcher" else "HdrColor")
+            picture = camera.get_picture("HdrColor")
             segmentation = camera.get_picture("Segmentation")[..., 1]
             box_id = box.per_scene_id
         mask = segmentation == box_id
@@ -164,9 +164,19 @@ class TestBatchedMirroredInstances(unittest.TestCase):
 
 
 class TestOpenSheetShadows(unittest.TestCase):
-    """An opaque open sheet still occludes what lies behind it, in `rt` and in raster."""
+    """A two-sided open sheet occludes what lies behind it in `rt` and `shadow_catcher`; a
+    one-sided face is invisible from behind to path and shadow rays alike, at any coverage."""
 
-    def _floor_brightness(self, pack: str, path: Path, with_sheet: bool) -> float:
+    def _floor_patch(
+        self,
+        pack: str,
+        path: Path,
+        two_sided: bool | None,
+        sheet_alpha: float = 1.0,
+        visibility: float = 1.0,
+    ) -> tuple[float, float]:
+        """Radiance and alpha of a floor patch below a sheet at the origin. The quad's front
+        faces +z while the light points down, so a shadow ray meets the sheet's back face."""
         with sapien.Scene() as scene:
             scene.set_ambient_light([0.0, 0.0, 0.0])
             scene.add_directional_light([0.0, 0.0, -1.0], [3.0, 3.0, 3.0], shadow=True)
@@ -177,34 +187,60 @@ class TestOpenSheetShadows(unittest.TestCase):
                     base_color=[1, 1, 1, 1], roughness=1.0, specular_weight=0.0
                 ),
             )
+            # the first render shape is the catcher of that pack
             floor_builder.build_kinematic().set_pose(sapien.Pose([0.0, 0.0, -0.05]))
-            if with_sheet:
+            if two_sided is not None:
                 sheet_builder = scene.create_actor_builder()
-                material = sapien.render.RenderMaterial(base_color=[0.5, 0.5, 0.5, 1])
-                material.two_sided = True
+                material = sapien.render.RenderMaterial(base_color=[0.5, 0.5, 0.5, sheet_alpha])
+                material.two_sided = two_sided
                 sheet_builder.add_visual_from_file(str(path), material=material)
-                sheet_builder.build_kinematic().set_pose(sapien.Pose([0.0, 0.0, 0.5]))
-            config = rt_config(pack) if pack != "default" else None
+                sheet = sheet_builder.build_kinematic()
+                sheet.set_pose(sapien.Pose([0.0, 0.0, 0.5]))
+                sheet.find_component_by_type(
+                    sapien.render.RenderBodyComponent
+                ).visibility = visibility
             camera = scene.add_camera(
-                "camera", SIZE, SIZE, 1.2, 0.05, 20.0, render_config=config
+                "camera", SIZE, SIZE, 1.2, 0.05, 20.0, render_config=rt_config(pack)
             )
             camera.entity.pose = sapien.Pose([-1.5, 0.0, 0.25], [0.9961947, 0.0, 0.0871557, 0.0])
             scene.update_render()
             camera.take_picture()
-            picture = camera.get_picture("Color" if pack == "default" else "HdrColor")
-        patch = picture[SIZE // 2 - 4 : SIZE // 2 + 4, SIZE // 2 - 6 : SIZE // 2 + 6, :3]
-        return float(patch.mean())
+            picture = camera.get_picture("HdrColor")
+        patch = picture[SIZE // 2 - 4 : SIZE // 2 + 4, SIZE // 2 - 6 : SIZE // 2 + 6]
+        # the catcher paints no radiance of its own: its alpha is the shadowness it measured
+        return float(patch[..., :3].mean()), float(patch[..., 3].mean())
 
-    def test_open_sheet_shadows_the_floor_in_ray_tracing(self) -> None:
-        """An opaque two-sided sheet blocks shadow rays on either face. A one-sided sheet is
-        invisible from the back for both path and shadow rays, so light-sampling strategies
-        must not disagree about its visibility."""
+    def test_a_two_sided_open_sheet_shadows_the_floor(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             path = write_mesh(directory, "quad.obj", QUAD)
-            unshadowed = self._floor_brightness("rt", path, False)
-            shadowed = self._floor_brightness("rt", path, True)
-            self.assertGreater(unshadowed, 0.3)
-            self.assertLess(shadowed, 0.6 * unshadowed)
+            for pack in ("rt", "shadow_catcher"):
+                with self.subTest(pack=pack):
+                    unshadowed, unshadowed_alpha = self._floor_patch(pack, path, None)
+                    shadowed, shadowed_alpha = self._floor_patch(pack, path, True)
+                    if pack == "rt":
+                        self.assertGreater(unshadowed, 0.3)
+                        self.assertLess(shadowed, 0.6 * unshadowed)
+                    else:
+                        self.assertLess(unshadowed_alpha, 0.05)
+                        self.assertGreater(shadowed_alpha, 0.6)
+
+    def test_a_one_sided_open_sheet_is_invisible_from_its_back_face(self) -> None:
+        """A one-sided sheet lit from behind neither darkens the floor nor shadows it, exactly
+        like the path rays that look through it. Blocking only the covered part of that back
+        face made lights and camera disagree: at 25% coverage the floor lost a quarter of its
+        light, and an almost invisible sheet (1% coverage) cast a 99% shadow."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = write_mesh(directory, "quad.obj", QUAD)
+            for pack in ("rt", "shadow_catcher"):
+                with self.subTest(pack=pack):
+                    unshadowed, unshadowed_alpha = self._floor_patch(pack, path, None)
+                    for sheet in ({"sheet_alpha": 1.0}, {"sheet_alpha": 0.75},
+                                  {"visibility": 0.25}):
+                        lit, alpha = self._floor_patch(pack, path, False, **sheet)
+                        if pack == "rt":
+                            self.assertAlmostEqual(lit, unshadowed, delta=0.03 * unshadowed)
+                        else:
+                            self.assertAlmostEqual(alpha, unshadowed_alpha, delta=0.05)
 
 
 class TestAlphaModes(unittest.TestCase):
