@@ -410,8 +410,10 @@ class RenderMaterial:
     alpha_mode: str
     """
     glTF alphaMode of base_color.a and of the base colour texture's alpha: "blend" (the default
-    for a new RenderMaterial) keeps it as stochastic coverage, "opaque" ignores the alpha
-    (including imported glTF OPAQUE materials), "mask" cuts out below alpha_cutoff.
+    for a new RenderMaterial) keeps it as geometry coverage (drawn per ray by the ray tracers;
+    alpha-tested at 0.5 by rasterization's opaque and shadow passes, blended by its transparent
+    passes), "opaque" ignores the alpha (including imported glTF OPAQUE materials), "mask" cuts
+    out below alpha_cutoff.
     """
     base_color: typing.Annotated[list[float], pybind11_stubgen.typing_ext.FixedSize(4)]
     """RGBA base colour; the alpha channel is the geometry coverage (cut-out), not transparency."""

@@ -47,13 +47,13 @@ void main() {
     texelAlpha = texel.a;
   }
 
-  // geometry coverage follows the material's alpha mode: OPAQUE covers, MASK cuts out below the
-  // cutoff, BLEND keeps the alpha (the deferred lighting pass blends by it)
-  float coverage = materialCoverage(material, texelAlpha);
-  if (coverage <= 0.0) {
+  // The deferred lighting pass cannot blend, so this opaque pass alpha-tests the material's
+  // coverage like shadow.frag; BLEND materials whose base colour alpha is below 1 go to the
+  // transparent pass instead, which blends.
+  if (!materialCoversOpaquePass(material, texelAlpha)) {
     discard;
   }
-  outAlbedo.a = coverage;
+  outAlbedo.a = 1.0;
   outAlbedo.rgb *= material.baseWeight;
 
   if (material.roughnessTexture >= 0) {

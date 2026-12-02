@@ -122,11 +122,18 @@ class TestRasterLayers(unittest.TestCase):
                 np.testing.assert_allclose(centre(pack, occluded), centre(pack, plain), atol=1e-3)
 
     def test_zero_coat_ior_renders_finite(self) -> None:
-        """coat_ior = 0 must not divide by zero in G-buffer/forward material evaluation."""
+        """coat_ior = 0 must not divide by zero in G-buffer/forward material evaluation: it
+        clamps to 1 like everywhere else, so the base specular under the coat (which a black
+        base and specular_weight 1 isolate) equals that of coat_ior = 1. Dividing the base IOR
+        by the coat IOR made its Fresnel NaN, which clamping hid as a missing highlight."""
+        fields = dict(coat_weight=1.0, coat_roughness=0.2, specular_weight=1.0)
         for pack in PACKS:
             with self.subTest(pack=pack):
-                pixel = centre(pack, black(coat_weight=1.0, coat_ior=0.0, coat_roughness=0.2))
-                self.assertTrue(np.all(np.isfinite(pixel)), f"{pack}: {pixel}")
+                unit = centre(pack, black(coat_ior=1.0, **fields))
+                self.assertGreater(float(unit.min()), 0.01, f"{pack}: no base highlight {unit}")
+                zero = centre(pack, black(coat_ior=0.0, **fields))
+                self.assertTrue(np.all(np.isfinite(zero)), f"{pack}: {zero}")
+                np.testing.assert_allclose(zero, unit, atol=1e-3, err_msg=pack)
 
     def test_inplace_alpha_transition_updates_raster_visibility(self) -> None:
         """Mutating a material's base_color alpha across opaque/translucent/invisible thresholds
@@ -187,6 +194,104 @@ class TestRasterLayers(unittest.TestCase):
                 box_mat.base_color = [1.0, 0.0, 0.0, 1.0]
                 restored = sample()
                 np.testing.assert_allclose(restored, opaque, atol=1e-3)
+
+
+def alpha_texture(alpha: float) -> sapien.render.RenderTexture2D:
+    """A white base colour texture of uniform alpha."""
+    pixels = np.full((2, 2, 4), 255, np.uint8)
+    pixels[..., 3] = round(alpha * 255)
+    return sapien.render.RenderTexture2D(pixels, "R8G8B8A8Unorm")
+
+
+class TestRasterAlphaCoverage(unittest.TestCase):
+    """Base colour texture alpha under each alpha mode in the rasterization packs. A BLEND
+    material whose base colour factor alpha is 1 is drawn by the opaque pass, which cannot blend:
+    it alpha-tests at one half like the shadow map does, so a surface is drawn exactly where it
+    casts a shadow. The deferred passes used to draw such a texel solid at any alpha above 0
+    while the shadow map dropped it below one half."""
+
+    def plate(self, pack: str, alpha: float) -> tuple[bool, float]:
+        """Whether the plate is seen straight from above, and the floor's brightness at the
+        centre of where its shadow falls relative to the open floor."""
+        with sapien.Scene() as scene:
+            scene.set_ambient_light([0.0, 0.0, 0.0])
+            scene.add_ground(
+                0.0,
+                render_material=sapien.render.RenderMaterial(
+                    base_color=[1, 1, 1, 1], specular_weight=0.0, roughness=1.0
+                ),
+            )
+            material = sapien.render.RenderMaterial(
+                base_color=[1.0, 0.2, 0.2, 1.0], specular_weight=0.0, roughness=1.0
+            )
+            material.alpha_mode = "blend"
+            material.base_color_texture = alpha_texture(alpha)
+            builder = scene.create_actor_builder()
+            builder.add_box_visual(half_size=[0.3, 0.3, 0.01], material=material)
+            plate = builder.build_kinematic()
+            plate.set_pose(sapien.Pose([0.0, 0.0, 0.5]))
+            # 45 degrees down toward +x: the plate's shadow is centred 0.5 m beside it
+            scene.add_directional_light(
+                [0.7071068, 0.0, -0.7071068], [2.0, 2.0, 2.0], shadow=True,
+                shadow_scale=2.0, shadow_near=-5.0, shadow_far=5.0, shadow_map_size=1024,
+            )
+            config = sapien.render.RenderConfig(pack)
+            if "ambientOcclusionStrength" in config.parameters:
+                config["ambientOcclusionStrength"] = 0.0
+            down = [0.7071068, 0.0, 0.7071068, 0.0]
+            above = scene.add_camera("above", SIZE, SIZE, 0.5, 0.1, 10.0, render_config=config)
+            above.entity.pose = sapien.Pose([0.0, 0.0, 2.0], down)
+            # looks down at the shadow; the plate covers only the bottom rows of its view, away
+            # from the pixels read here
+            shadow = scene.add_camera("shadow", SIZE, SIZE, 0.5, 0.1, 10.0,
+                                      render_config=config)
+            shadow.entity.pose = sapien.Pose([0.5, 0.0, 2.0], down)
+            scene.update_render()
+            above.take_picture()
+            shadow.take_picture()
+            seen = int(above.get_picture("Segmentation")[SIZE // 2, SIZE // 2, 1])
+            lum = shadow.get_picture("Lighting")[..., :3].mean(axis=-1)
+            # the corner looks at open floor (x = 1.0, y = 0.5), outside the shadow
+            open_floor = float(lum[0, 0])
+            self.assertGreater(open_floor, 0.3, f"{pack}: the open floor must be lit")
+            return seen == plate.per_scene_id, float(lum[SIZE // 2, SIZE // 2]) / open_floor
+
+    def test_blend_texture_alpha_is_an_alpha_test_in_the_opaque_pass(self) -> None:
+        for pack in ("default", "vr_default", "point"):
+            with self.subTest(pack=pack):
+                seen, shadowed = self.plate(pack, 0.3)
+                self.assertFalse(seen, f"{pack}: an alpha 0.3 texel must not be drawn solid")
+                self.assertGreater(shadowed, 0.9, f"{pack}: and casts no shadow")
+                seen, shadowed = self.plate(pack, 0.7)
+                self.assertTrue(seen, f"{pack}: an alpha 0.7 texel is drawn")
+                self.assertLess(shadowed, 0.2, f"{pack}: and casts a shadow")
+
+    def test_trivial_pack_cuts_mask_holes(self) -> None:
+        """The unlit `trivial` pack honours the alpha mode: a MASK texel below the cutoff is not
+        drawn (it was blended at its alpha while still writing depth), an OPAQUE one is drawn
+        fully covering whatever its texture alpha."""
+        def centre_of(alpha_mode: str) -> tuple[int, float]:
+            with sapien.Scene() as scene:
+                material = sapien.render.RenderMaterial(base_color=[1.0, 0.0, 0.0, 1.0])
+                material.alpha_mode = alpha_mode
+                material.base_color_texture = alpha_texture(0.2)
+                builder = scene.create_actor_builder()
+                builder.add_box_visual(half_size=[0.5] * 3, material=material)
+                box = builder.build_kinematic()
+                camera = scene.add_camera("camera", SIZE, SIZE, 1.0, 0.05, 10.0,
+                                          render_config=sapien.render.RenderConfig("trivial"))
+                camera.entity.pose = sapien.Pose([-3.0, 0.0, 0.0])
+                scene.update_render()
+                camera.take_picture()
+                seen = int(camera.get_picture("Segmentation")[SIZE // 2, SIZE // 2, 1])
+                alpha = float(camera.get_picture("Color")[SIZE // 2, SIZE // 2, 3])
+                return seen == box.per_scene_id, alpha
+
+        seen, _ = centre_of("mask")
+        self.assertFalse(seen, "a MASK texel below the cutoff is cut out")
+        seen, alpha = centre_of("opaque")
+        self.assertTrue(seen)
+        self.assertAlmostEqual(alpha, 1.0, delta=1e-3, msg="OPAQUE ignores the texture alpha")
 
 
 if __name__ == "__main__":
