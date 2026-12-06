@@ -218,11 +218,9 @@ RayTracingShaderPack::RayTracingShaderPack(std::string const &shaderDir,
         cameraRmissFile.string(), vk::ShaderStageFlagBits::eMissKHR, defines));
   }
 
-  {
-    auto shadowRmissFile = path / "shadow.rmiss";
-    if (!fs::exists(shadowRmissFile)) {
-      throw std::runtime_error("ray tracing shader directory must contain shadow.rmiss");
-    }
+  // Optional miss shader 1, for packs that trace shadow rays through the pipeline. The built-in
+  // packs trace them as ray queries and have none.
+  if (auto shadowRmissFile = path / "shadow.rmiss"; fs::exists(shadowRmissFile)) {
     mMissGroupParsers.push_back({"shadow", std::make_unique<RayTracingStageParser>()});
     allParsers.push_back(mMissGroupParsers.back().miss.get());
     futures.push_back(mMissGroupParsers.back().miss->loadFileAsync(

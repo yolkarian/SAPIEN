@@ -289,7 +289,18 @@ public:
   bool wantsPointShadowPass() const;
   std::shared_ptr<scene::RasterShadowMaps> getShadowMaps() const { return mShadowMaps; }
 
+  /** Record this scene's shadow passes. They carry no dependencies of their own: record them
+   *  between RecordShadowMapBarrier(..., true) and RecordShadowMapBarrier(..., false) over the
+   *  maps of every scene in the batch. */
   void recordShadowsInto(vk::CommandBuffer commandBuffer);
+  /** Transition the shadow maps of `maps` around one batch of shadow passes. Before the batch
+   *  (`toWrite`) they go to DEPTH_STENCIL_ATTACHMENT_OPTIMAL once earlier fragment-shader reads
+   *  are done, their contents discarded (every layer's first pass clears it); after it, back to
+   *  SHADER_READ_ONLY_OPTIMAL for the lighting passes. One barrier covers every map of the batch,
+   *  so the shadow passes in between overlap instead of each waiting for the previous one. */
+  static void RecordShadowMapBarrier(vk::CommandBuffer commandBuffer,
+                                     std::vector<scene::RasterShadowMaps const *> const &maps,
+                                     bool toWrite);
   void recordRenderPassesInto(vk::CommandBuffer commandBuffer);
 
   void forceUploadCameraBuffer(scene::Camera &camera);

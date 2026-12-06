@@ -192,6 +192,10 @@ The `rt` path tracer samples its lights:
 - Building needs the Zig module `3rd_party/sapien-vulkan-2/src/renderer/alias_table.zig`
   (linked into svulkan2, whose `cmake/zig.cmake` SAPIEN shares; wheels and the SDK need no Zig
   at run time).
+- `rt` and `shadow_catcher` trace shadow rays inline with a ray query from the closest-hit
+  shader (`common/rt_shadow.glsl`, `traceShadowTransmittance`), about 3x cheaper per sample than
+  the pipeline trace they replace, with unchanged images. A custom ray-tracing pack may omit
+  `shadow.rmiss` (miss shader 1 when present); the built-in packs no longer ship it.
 
 Shader packs declare their parameters in `pack.json`:
 

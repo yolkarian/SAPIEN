@@ -518,9 +518,10 @@ std::future<void> ShaderPackInstance::loadAsync() {
 
       PipelineResources res;
       res.layout = shadowPass->createPipelineLayout(device, descriptorSetLayouts);
+      // cleared; the renderer's barriers keep the map in the attachment layout around the pass
       res.renderPass = shadowPass->createRenderPass(
           device, {}, mDesc.config->depthFormat, {},
-          {vk::ImageLayout::eUndefined, vk::ImageLayout::eShaderReadOnlyOptimal},
+          {vk::ImageLayout::eUndefined, vk::ImageLayout::eDepthStencilAttachmentOptimal},
           vk::SampleCountFlagBits::e1);
       res.pipeline = shadowPass->createPipeline(
           device, res.layout.get(), res.renderPass.get(), vk::CullModeFlagBits::eFront,
@@ -551,13 +552,11 @@ std::future<void> ShaderPackInstance::loadAsync() {
         }
       }
 
-      std::pair<vk::ImageLayout, vk::ImageLayout> layouts;
-      if (shadowPass) {
-        layouts = {vk::ImageLayout::eShaderReadOnlyOptimal,
-                   vk::ImageLayout::eShaderReadOnlyOptimal};
-      } else {
-        layouts = {vk::ImageLayout::eUndefined, vk::ImageLayout::eShaderReadOnlyOptimal};
-      }
+      // the point sets load the mesh pass's depth, or clear the map when there is none
+      std::pair<vk::ImageLayout, vk::ImageLayout> layouts{
+          shadowPass ? vk::ImageLayout::eDepthStencilAttachmentOptimal
+                     : vk::ImageLayout::eUndefined,
+          vk::ImageLayout::eDepthStencilAttachmentOptimal};
 
       PipelineResources res;
       res.layout = pointShadowPass->createPipelineLayout(device, descriptorSetLayouts);

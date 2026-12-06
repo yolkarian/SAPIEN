@@ -1,5 +1,6 @@
 #include "svulkan2/renderer/renderer.h"
 #include "../common/logger.h"
+#include "svulkan2/common/format.h"
 #include "svulkan2/common/profiler.h"
 #include "svulkan2/core/command_pool.h"
 #include "svulkan2/resource/manager.h"
@@ -415,6 +416,16 @@ void Renderer::recordShadowsInto(vk::CommandBuffer cb) {
   }
 
   if (mShaderPack->getPointShadowPass() && shadowViewCount > 0) {
+    if (mShaderPack->getShadowPass()) {
+      // the point-set passes load and extend the depth the mesh passes wrote to the same maps
+      vk::MemoryBarrier depthWritten(vk::AccessFlagBits::eDepthStencilAttachmentWrite,
+                                     vk::AccessFlagBits::eDepthStencilAttachmentRead |
+                                         vk::AccessFlagBits::eDepthStencilAttachmentWrite);
+      cb.pipelineBarrier(vk::PipelineStageFlagBits::eLateFragmentTests,
+                         vk::PipelineStageFlagBits::eEarlyFragmentTests |
+                             vk::PipelineStageFlagBits::eLateFragmentTests,
+                         {}, depthWritten, {}, {});
+    }
     auto objects = mScene->getPointObjects();
     auto pointShadowPass = mShaderPack->getPointShadowPass();
     std::vector<vk::ClearValue> clearValues;
@@ -473,6 +484,44 @@ void Renderer::recordShadowsInto(vk::CommandBuffer cb) {
   }
 }
 
+void Renderer::RecordShadowMapBarrier(vk::CommandBuffer cb,
+                                      std::vector<scene::RasterShadowMaps const *> const &maps,
+                                      bool toWrite) {
+  std::vector<vk::ImageMemoryBarrier> barriers;
+  auto add = [&](std::vector<std::shared_ptr<resource::SVRenderTarget>> const &targets) {
+    for (auto const &target : targets) {
+      auto &image = target->getImage();
+      barriers.push_back(vk::ImageMemoryBarrier(
+          toWrite ? vk::AccessFlags{} : vk::AccessFlagBits::eDepthStencilAttachmentWrite,
+          toWrite ? vk::AccessFlagBits::eDepthStencilAttachmentRead |
+                        vk::AccessFlagBits::eDepthStencilAttachmentWrite
+                  : vk::AccessFlagBits::eShaderRead,
+          toWrite ? vk::ImageLayout::eUndefined : vk::ImageLayout::eDepthStencilAttachmentOptimal,
+          toWrite ? vk::ImageLayout::eDepthStencilAttachmentOptimal
+                  : vk::ImageLayout::eShaderReadOnlyOptimal,
+          VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, image.getVulkanImage(),
+          vk::ImageSubresourceRange(getFormatAspectFlags(image.getFormat()), 0, 1, 0,
+                                    image.getArrayLayers())));
+    }
+  };
+  for (auto const *shadowMaps : maps) {
+    add(shadowMaps->directionalReadTargets);
+    add(shadowMaps->pointReadTargets);
+    add(shadowMaps->spotReadTargets);
+    add(shadowMaps->texturedReadTargets);
+  }
+  if (barriers.empty()) {
+    return;
+  }
+  vk::PipelineStageFlags depthTests = vk::PipelineStageFlagBits::eEarlyFragmentTests |
+                                      vk::PipelineStageFlagBits::eLateFragmentTests;
+  cb.pipelineBarrier(toWrite ? vk::PipelineStageFlags(vk::PipelineStageFlagBits::eFragmentShader)
+                             : depthTests,
+                     toWrite ? depthTests
+                             : vk::PipelineStageFlags(vk::PipelineStageFlagBits::eFragmentShader),
+                     {}, {}, {}, barriers);
+}
+
 void Renderer::recordShadows() {
   if (!mContext->isVulkanAvailable()) {
     return;
@@ -483,7 +532,13 @@ void Renderer::recordShadows() {
   mShadowCommandBuffer = mShadowCommandPool->allocateCommandBuffer();
 
   mShadowCommandBuffer->begin(vk::CommandBufferBeginInfo({}, {}));
+  std::vector<scene::RasterShadowMaps const *> maps;
+  if (mShadowMaps) {
+    maps.push_back(mShadowMaps.get());
+  }
+  RecordShadowMapBarrier(mShadowCommandBuffer.get(), maps, true);
   recordShadowsInto(mShadowCommandBuffer.get());
+  RecordShadowMapBarrier(mShadowCommandBuffer.get(), maps, false);
   mShadowCommandBuffer->end();
 }
 

@@ -1,5 +1,5 @@
-// One payload at location 0 for every ray (camera, BSDF continuation and shadow), so the one
-// any-hit shader can tell a shadow ray (isShadow) from a path ray.
+// The payload of path rays (camera and BSDF continuation). Shadow rays are ray queries traced
+// from the closest-hit shaders (common/rt_shadow.glsl) and carry no payload.
 struct Ray {
   vec3 origin;
   vec3 direction;
@@ -23,10 +23,6 @@ struct Ray {
   float bsdfPdf;
   float envLightPdf;
   vec3 scatterOrigin;
-
-  // shadow rays: the light left after transparent occluders; the shadow miss clears isShadow
-  vec3 transmittance;
-  int isShadow;
 
   // 1 when the closest hit scattered light, 0 for a miss or for the pass-through of the
   // uncovered part of a surface (geometry_opacity / object transparency). AOV classification

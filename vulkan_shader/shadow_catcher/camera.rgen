@@ -111,8 +111,6 @@ void main() {
     ray.alpha = 1.0;
     ray.attenuation = vec3(1.0);
     ray.depth = 0;
-    ray.transmittance = vec3(1.0);
-    ray.isShadow = 0;
     ray.scattered = 0;
     ray.hit = 0;
 

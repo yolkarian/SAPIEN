@@ -137,8 +137,6 @@ void main() {
     ray.prevWorldPos = vec3(0.0);
     ray.segmentation = uvec4(0);
     ray.depth = 0;
-    ray.isShadow = 0;
-    ray.transmittance = vec3(1.0);
     ray.bsdfPdf = -1.0; // a camera ray: light it finds is never light-sampled
     ray.envLightPdf = 0.0;
     ray.scatterOrigin = origin.xyz;

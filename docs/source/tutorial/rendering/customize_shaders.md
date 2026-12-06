@@ -391,6 +391,15 @@ Giving a material a texture none of the scene's materials used before rebuilds t
 ray-tracing tables before the next frame; a batched group cannot grow its `textures[]`
 after `gpu_init()` and raises `RuntimeError` instead.
 
+A ray-tracing pack needs `camera.rgen`, `camera.rmiss`, `camera.rchit` and
+`camera.rahit`; `point.rint` with `point.rchit` adds point sets, and an optional
+`shadow.rmiss` becomes miss shader 1. The built-in `rt` and `shadow_catcher` packs
+trace shadow rays inline with a ray query from the closest-hit shader
+(`common/rt_shadow.glsl`, `traceShadowTransmittance`) and have no `shadow.rmiss`: a
+`traceRayEXT` from the closest-hit shader suspends it and moves its whole state (the
+surface's OpenPBR material and the payload) through the ray-tracing stack for every
+shadow ray, which cost about three times as much per sample.
+
 ## Post-processing passes
 
 `"post"` in `pack.json` lists compute passes that run in the listed order, each
