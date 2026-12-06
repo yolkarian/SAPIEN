@@ -667,8 +667,8 @@ class Shadows(unittest.TestCase):
                 self.assertLess(float(blocked.mean()), 0.05 * float(lit.mean()))
 
     def test_point_clouds_cast_shadows(self) -> None:
-        """Point sets are opaque geometry, which never runs any-hit: the shadow ray must still
-        count as blocked."""
+        """A point set is procedural geometry: the shadow ray query must test its spheres itself
+        and count a hit as blocked."""
         lit = self.shadow(None)
         blocked = self.shadow(None, cloud=True)
         np.testing.assert_allclose(blocked, 0.0, atol=1e-3 * float(lit.mean()))

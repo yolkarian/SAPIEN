@@ -75,66 +75,28 @@ vk::UniqueRenderPass ShadowPassParser::createRenderPass(
         &colorTargetLayouts,
     std::pair<vk::ImageLayout, vk::ImageLayout> const &depthLayout,
     vk::SampleCountFlagBits sampleCount) const {
+  // The renderer keeps the shadow maps in DEPTH_STENCIL_ATTACHMENT_OPTIMAL from one barrier
+  // before every shadow pass of a submission to one after them
+  // (Renderer::RecordShadowMapBarrier), so this pass neither transitions its map nor depends on
+  // the passes around it: the passes of different maps and cascades overlap instead of each
+  // waiting for the previous one's depth writes. `depthLayout.first == eUndefined` selects a
+  // clear, anything else a load of what an earlier pass of the submission wrote.
   std::vector<vk::AttachmentDescription> attachmentDescriptions;
-
-  // Only Depth Attachment needed for Shadow Mapping
   attachmentDescriptions.push_back(vk::AttachmentDescription(
       vk::AttachmentDescriptionFlags(), depthFormat, sampleCount,
-      depthLayout.first == vk::ImageLayout::eUndefined
-          ? vk::AttachmentLoadOp::eClear
-          : vk::AttachmentLoadOp::eLoad,
+      depthLayout.first == vk::ImageLayout::eUndefined ? vk::AttachmentLoadOp::eClear
+                                                       : vk::AttachmentLoadOp::eLoad,
       vk::AttachmentStoreOp::eStore, vk::AttachmentLoadOp::eDontCare,
-      vk::AttachmentStoreOp::eDontCare,
-      depthLayout.first,    // Initial Layout
-      depthLayout.second)); // Final Layout
+      vk::AttachmentStoreOp::eDontCare, vk::ImageLayout::eDepthStencilAttachmentOptimal,
+      vk::ImageLayout::eDepthStencilAttachmentOptimal));
 
-  vk::AttachmentReference depthAttachment(
-      0, vk::ImageLayout::eDepthStencilAttachmentOptimal);
+  vk::AttachmentReference depthAttachment(0, vk::ImageLayout::eDepthStencilAttachmentOptimal);
 
-  vk::SubpassDescription subpassDescription(
-      {}, vk::PipelineBindPoint::eGraphics, 0, nullptr, 0, nullptr, nullptr,
-      &depthAttachment);
-
-  // Ensure prior fragment reads of scene-owned shadow maps finish before the depth clear/write,
-  // and shadow writes become visible to subsequent fragment reads and point-shadow loads.
-  std::array<vk::SubpassDependency, 2> deps{
-      vk::SubpassDependency(
-          VK_SUBPASS_EXTERNAL, 0,
-          vk::PipelineStageFlagBits::eFragmentShader |
-              vk::PipelineStageFlagBits::eColorAttachmentOutput |
-              vk::PipelineStageFlagBits::eEarlyFragmentTests |
-              vk::PipelineStageFlagBits::eLateFragmentTests,
-          vk::PipelineStageFlagBits::eEarlyFragmentTests |
-              vk::PipelineStageFlagBits::eLateFragmentTests |
-              vk::PipelineStageFlagBits::eFragmentShader |
-              vk::PipelineStageFlagBits::eColorAttachmentOutput,
-          vk::AccessFlagBits::eShaderRead |
-              vk::AccessFlagBits::eColorAttachmentWrite |
-              vk::AccessFlagBits::eDepthStencilAttachmentWrite,
-          vk::AccessFlagBits::eDepthStencilAttachmentRead |
-              vk::AccessFlagBits::eDepthStencilAttachmentWrite |
-              vk::AccessFlagBits::eShaderRead |
-              vk::AccessFlagBits::eColorAttachmentWrite),
-      vk::SubpassDependency(
-          0, VK_SUBPASS_EXTERNAL,
-          vk::PipelineStageFlagBits::eColorAttachmentOutput |
-              vk::PipelineStageFlagBits::eEarlyFragmentTests |
-              vk::PipelineStageFlagBits::eLateFragmentTests,
-          vk::PipelineStageFlagBits::eFragmentShader |
-              vk::PipelineStageFlagBits::eEarlyFragmentTests |
-              vk::PipelineStageFlagBits::eLateFragmentTests |
-              vk::PipelineStageFlagBits::eColorAttachmentOutput,
-          vk::AccessFlagBits::eColorAttachmentWrite |
-              vk::AccessFlagBits::eDepthStencilAttachmentWrite,
-          vk::AccessFlagBits::eShaderRead |
-              vk::AccessFlagBits::eDepthStencilAttachmentRead |
-              vk::AccessFlagBits::eDepthStencilAttachmentWrite |
-              vk::AccessFlagBits::eColorAttachmentWrite),
-  };
+  vk::SubpassDescription subpassDescription({}, vk::PipelineBindPoint::eGraphics, 0, nullptr, 0,
+                                            nullptr, nullptr, &depthAttachment);
 
   return device.createRenderPassUnique(vk::RenderPassCreateInfo(
-      {}, attachmentDescriptions.size(), attachmentDescriptions.data(), 1,
-      &subpassDescription, 2, deps.data()));
+      {}, attachmentDescriptions.size(), attachmentDescriptions.data(), 1, &subpassDescription));
 }
 
 vk::UniquePipeline ShadowPassParser::createPipeline(

@@ -521,6 +521,11 @@ void BatchedCamera::recordGroupedRasterCommands() {
       }
     }
   }
+  // One barrier before and one after all scenes' shadow passes: the passes carry no dependencies
+  // of their own, so the GPU overlaps the passes of different scenes and cascades.
+  std::vector<svulkan2::scene::RasterShadowMaps const *> shadowMapsBatch(shadowOrder.begin(),
+                                                                         shadowOrder.end());
+  svulkan2::renderer::Renderer::RecordShadowMapBarrier(cb, shadowMapsBatch, true);
   for (auto *key : shadowOrder) {
     auto *cam = shadowOwners.at(key);
     auto &raster = static_cast<svulkan2::renderer::Renderer &>(cam->getInternalRenderer());
@@ -529,6 +534,7 @@ void BatchedCamera::recordGroupedRasterCommands() {
     mGroupedShadowScenes.push_back(
         {cam->getInternalRenderScene(), std::move(shadowMaps), raster.wantsPointShadowPass()});
   }
+  svulkan2::renderer::Renderer::RecordShadowMapBarrier(cb, shadowMapsBatch, false);
 
   // 2. Per-camera raster passes (and optional post-processing chain).
   for (auto &cam : mCameras) {

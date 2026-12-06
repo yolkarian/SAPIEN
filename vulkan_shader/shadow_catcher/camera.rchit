@@ -1,5 +1,6 @@
 #version 460
 #extension GL_EXT_ray_tracing : require
+#extension GL_EXT_ray_query : require
 #extension GL_EXT_scalar_block_layout : enable
 #extension GL_EXT_nonuniform_qualifier : enable
 
@@ -93,18 +94,14 @@ float maxVec3(vec3 v) {
   return max(v.x, max(v.y, v.z));
 }
 
-// Shadow rays share payload 0 so camera.rahit handles transparent occluders and back-face culling.
+#include "../common/rt_shadow.glsl"
+
+// Light reaching origin from direction L within tMax, after transparent occluders.
 vec3 traceShadow(vec3 origin, vec3 L, float tMax, uint mask) {
   if (tMax <= 0.001) {
     return vec3(1.0);
   }
-  ray.isShadow = 1;
-  ray.transmittance = vec3(1.0);
-  traceRayEXT(tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT, mask,
-              0, 0, 1, origin, 0.001, L, tMax, 0);
-  vec3 transmittance = ray.isShadow == 0 ? ray.transmittance : vec3(0.0);
-  ray.isShadow = 0;
-  return transmittance;
+  return traceShadowTransmittance(origin, L, 0.001, tMax, mask);
 }
 
 // the BSDF times cos toward world direction L at a surface with shading frame `frame`

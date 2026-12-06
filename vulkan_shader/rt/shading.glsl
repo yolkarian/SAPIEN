@@ -1,17 +1,12 @@
 #include "integrator_common.glsl"
 
-// Shadow rays share the path payload. Transparent occluders scale ray.transmittance in the
-// any-hit shader (camera.rahit) and let the ray go on; an opaque occluder ends it (opaque
-// geometry such as point sets never runs any-hit), so only a ray that reaches the shadow miss
-// shader, which clears isShadow, is unoccluded.
+#define RT_SHADOW_POINT_SETS
+#include "../common/rt_shadow.glsl"
+
+// Light that reaches s.pos's offset origin from direction L within tMax, after transparent
+// occluders (common/rt_shadow.glsl).
 vec3 traceShadow(vec3 origin, vec3 L, float tMax) {
-  ray.isShadow = 1;
-  ray.transmittance = vec3(1.0);
-  traceRayEXT(tlas, gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsSkipClosestHitShaderEXT, 0x02,
-              0, 0, 1, origin, 0.0, L, tMax, 0);
-  vec3 transmittance = ray.isShadow == 0 ? ray.transmittance : vec3(0.0);
-  ray.isShadow = 0;
-  return transmittance;
+  return traceShadowTransmittance(origin, L, 0.0, tMax, 0x02u);
 }
 
 struct DirectLighting {

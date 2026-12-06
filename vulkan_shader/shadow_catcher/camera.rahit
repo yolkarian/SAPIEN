@@ -63,55 +63,8 @@ void main() {
   // a two-sided surface shows both faces, like a thin-walled one
   bool backFaceVisible = mat.thinWalled != 0 || mat.twoSided != 0;
 
-  if (ray.isShadow != 0) {
-    float texelAlpha = 1.0;
-    vec3 baseTint = clamp(mat.baseColor.rgb, 0.0, 1.0);
-    float transmissionWeight = mat.transmissionWeight;
-    float metallic = mat.metallic;
-    if (mat.baseColorTexture >= 0 || mat.transmissionTexture >= 0 || mat.metallicTexture >= 0) {
-      vec2 uv = interpolateUV(geometryIndex);
-      if (mat.baseColorTexture >= 0) {
-        vec4 texel = textureLod(textures[nonuniformEXT(mat.baseColorTexture)],
-                                materialUV(mat.textureTransforms[0], uv), 0.0);
-        texelAlpha = texel.a;
-        baseTint *= clamp(texel.rgb, 0.0, 1.0);
-      }
-      if (mat.transmissionTexture >= 0) {
-        transmissionWeight = textureLod(textures[nonuniformEXT(mat.transmissionTexture)],
-                                        materialUV(mat.textureTransforms[5], uv), 0.0).x;
-      }
-      if (mat.metallicTexture >= 0) {
-        metallic = textureLod(textures[nonuniformEXT(mat.metallicTexture)],
-                              materialUV(mat.textureTransforms[3], uv), 0.0).x;
-      }
-    }
-    float coverage =
-        materialCoverage(mat, texelAlpha) * (1.0 - clamp(obj.transparency, 0.0, 1.0));
-    float transmission = clamp(transmissionWeight, 0.0, 1.0) * (1.0 - clamp(metallic, 0.0, 1.0));
-    // A one-sided material is invisible from its back face for shadow and path rays alike,
-    // whatever the face's coverage: the path ray skips the same face, so a partly covered one
-    // must not block light either. Opaque two-sided/thin-walled sheets block from both sides;
-    // the ordinary covered path below does so without an early return.
-    if (isInside && !backFaceVisible && transmissionWeight < 1e-4) {
-      ignoreIntersectionEXT;
-      return;
-    }
-    // Light takes the transmission tint where it enters a body or crosses a thin wall. A
-    // two-sided transmissive body is still a body, so leaving it adds no tint: openpbrSurface
-    // treats a hit inside a body as interior whatever twoSided says.
-    bool tintHere = !isInside || mat.thinWalled != 0;
-    vec3 tint = tintHere ? clamp(mat.transmissionColor, 0.0, 1.0) : vec3(1.0);
-    if (mat.transmissionTintByBaseColor != 0) {
-      tint = tintHere ? baseTint : vec3(1.0);
-    }
-    ray.transmittance *= mix(vec3(1.0), transmission * tint, coverage);
-    if (max(ray.transmittance.x, max(ray.transmittance.y, ray.transmittance.z)) > 0.0) {
-      ignoreIntersectionEXT;
-    }
-    return;
-  }
-
-  // back faces of opaque single-sided surfaces are invisible
+  // Back faces of opaque single-sided surfaces are invisible, to shadow rays too
+  // (common/rt_shadow.glsl).
   if (isInside && !backFaceVisible) {
     float transmissionWeight = mat.transmissionWeight;
     if (mat.transmissionTexture >= 0) {

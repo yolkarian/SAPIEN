@@ -1,4 +1,5 @@
-// One payload at location 0 for path and shadow rays so camera.rahit handles both.
+// The payload of path rays. Shadow rays are ray queries traced from the closest-hit shader
+// (common/rt_shadow.glsl) and carry no payload.
 struct Ray {
   vec3 origin;
   vec3 direction;
@@ -13,8 +14,6 @@ struct Ray {
   // closest hit shader uses 0 to recognise the path's first scattering vertex.
   uint depth;
   uint seed;
-  vec3 transmittance;
-  int isShadow;
   // 1 when the closest hit scattered light, 0 for a miss or for the pass-through of the
   // uncovered part of a surface. The ray generator clears it before every trace, so a hit that
   // did not scatter is a pass-through whatever the path did before it.
