@@ -112,6 +112,12 @@ public:
     markLightStateDirty();
   }
 
+  uint32_t getShadowCascades() const { return mShadowCascades; }
+  /** number of rasterization shadow map cascades, 1 to 3; fewer cascades keep the outermost
+   *  ones, so the light renders fewer shadow passes into less memory at coarser detail near
+   *  its origin */
+  void setShadowCascades(uint32_t count);
+
   float getSoftness() const { return mSoftness; }
   void setSoftness(float softness);
 
@@ -129,6 +135,7 @@ private:
   svulkan2::scene::DirectionalLight *mDirectionalLight{};
   float mShadowHalfSize{10.f};
   float mSoftness{0.f};
+  uint32_t mShadowCascades{svulkan2::scene::DirectionalLight::kMaxShadowCascadeCount};
 };
 
 class SapienRenderSpotLightComponent : public SapienRenderLightComponent {

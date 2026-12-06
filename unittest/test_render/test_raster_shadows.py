@@ -40,58 +40,79 @@ def make_default_config(pack: str = "default") -> sapien.render.RenderConfig:
     return cfg
 
 
+def build_cascade_scene(
+    scene: sapien.Scene,
+) -> tuple[
+    sapien.render.RenderDirectionalLightComponent,
+    sapien.render.RenderCameraComponent,
+    sapien.render.RenderCameraComponent,
+]:
+    """A 10 m directional shadow extent at 256 px over a 4 cm bar near the origin and a wide
+    occluder 6 m away, with an overhead camera over each shadow."""
+    scene.set_ambient_light([0.0, 0.0, 0.0])
+    scene.add_ground(
+        0.0,
+        render_material=sapien.render.RenderMaterial(
+            base_color=[1, 1, 1, 1], specular_weight=0.0, roughness=1.0
+        ),
+    )
+    light = scene.add_directional_light(
+        [0.7071068, 0.0, -0.7071068],
+        [2.0, 2.0, 2.0],
+        shadow=True,
+        shadow_scale=10.0,
+        shadow_near=-10.0,
+        shadow_far=10.0,
+        shadow_map_size=256,
+    )
+
+    # Thin 4 cm bar (2 cm tall) inside cascade 0 ([-1.5, 1.5]): at 256 px, single-map
+    # texel would be 7.8 cm (2x wider than the bar); cascade 0 texel is 1.17 cm.
+    # Light shines along (+X, 0, -Z) so the ~6 cm shadow falls at (0.3, 0, 0), running
+    # horizontally along Y across the overhead camera's image.
+    add_box(scene, [0.02, 0.4, 0.01], sapien.Pose([0.0, 0.0, 0.3]))
+    # Wide occluder inside cascade 2 (outside cascades 0 and 1, which end at 4.0 m);
+    # box spans x in [5.6, 6.4] at z=1.0, so its 45-deg shadow falls at x in [6.6, 7.4]
+    add_box(scene, [0.4, 0.4, 0.05], sapien.Pose([6.0, 0.0, 1.0]))
+
+    cfg = make_default_config("default")
+    near_cam = scene.add_camera("near", 128, 128, 0.4, 0.05, 20.0, render_config=cfg)
+    near_cam.entity.pose = sapien.Pose([0.3, 0.0, 0.8], [0.7071068, 0.0, 0.7071068, 0.0])
+
+    far_cam = scene.add_camera("far", 64, 64, 0.4, 0.1, 20.0, render_config=cfg)
+    # Centered on the shadow at (7.0, 0, 0), clear of the occluder box itself
+    far_cam.entity.pose = sapien.Pose([7.0, 0.0, 1.5], [0.7071068, 0.0, 0.7071068, 0.0])
+    return light, near_cam, far_cam
+
+
+def capture_cascade_scene(
+    scene: sapien.Scene,
+    near_cam: sapien.render.RenderCameraComponent,
+    far_cam: sapien.render.RenderCameraComponent,
+) -> tuple[np.ndarray, float]:
+    """Return the near camera's luminance profile across the bar's shadow and the far
+    camera's luminance at the centre of the distant occluder's shadow."""
+    scene.update_render()
+    near_cam.take_picture()
+    far_cam.take_picture()
+    near_lum = near_cam.get_picture("Lighting")[..., :3].mean(axis=-1)
+    # Overhead camera rows run along -X, sweeping perpendicular to the 4 cm shadow bar
+    profile = near_lum[:, 60:68].mean(axis=1)
+    far_lum = far_cam.get_picture("Lighting")[..., :3].mean(axis=-1)
+    return profile, float(far_lum[28:36, 28:36].mean())
+
+
 class TestRasterShadows(unittest.TestCase):
     def test_directional_cascades_near_detail_and_full_coverage(self) -> None:
         """With a large shadow_half_size (10 m) and coarse 256 px map, cascade 0 (0.15x)
         still resolves a 4 cm thin bar near the origin, while cascade 2 (1.0x) still
         shadows an occluder 6 m away."""
         with sapien.Scene() as scene:
-            scene.set_ambient_light([0.0, 0.0, 0.0])
-            scene.add_ground(
-                0.0,
-                render_material=sapien.render.RenderMaterial(
-                    base_color=[1, 1, 1, 1], specular_weight=0.0, roughness=1.0
-                ),
-            )
-            light = scene.add_directional_light(
-                [0.7071068, 0.0, -0.7071068],
-                [2.0, 2.0, 2.0],
-                shadow=True,
-                shadow_scale=10.0,
-                shadow_near=-10.0,
-                shadow_far=10.0,
-                shadow_map_size=256,
-            )
+            light, near_cam, far_cam = build_cascade_scene(scene)
             self.assertEqual(light.softness, 0.0)
+            self.assertEqual(light.shadow_cascades, 3)
 
-            # Thin 4 cm bar (2 cm tall) inside cascade 0 ([-1.5, 1.5]): at 256 px, single-map
-            # texel would be 7.8 cm (2x wider than the bar); cascade 0 texel is 1.17 cm.
-            # Light shines along (+X, 0, -Z) so the ~6 cm shadow falls at (0.3, 0, 0), running
-            # horizontally along Y across the overhead camera's image.
-            add_box(scene, [0.02, 0.4, 0.01], sapien.Pose([0.0, 0.0, 0.3]))
-            # Wide occluder inside cascade 2 (outside cascades 0 and 1, which end at 4.0 m);
-            # box spans x in [5.6, 6.4] at z=1.0, so its 45-deg shadow falls at x in [6.6, 7.4]
-            add_box(scene, [0.4, 0.4, 0.05], sapien.Pose([6.0, 0.0, 1.0]))
-
-            cfg = make_default_config("default")
-            near_cam = scene.add_camera("near", 128, 128, 0.4, 0.05, 20.0, render_config=cfg)
-            near_cam.entity.pose = sapien.Pose(
-                [0.3, 0.0, 0.8], [0.7071068, 0.0, 0.7071068, 0.0]
-            )
-
-            far_cam = scene.add_camera("far", 64, 64, 0.4, 0.1, 20.0, render_config=cfg)
-            # Centered on the shadow at (7.0, 0, 0), clear of the occluder box itself
-            far_cam.entity.pose = sapien.Pose(
-                [7.0, 0.0, 1.5], [0.7071068, 0.0, 0.7071068, 0.0]
-            )
-
-            scene.update_render()
-            near_cam.take_picture()
-            far_cam.take_picture()
-
-            near_lum = near_cam.get_picture("Lighting")[..., :3].mean(axis=-1)
-            # Overhead camera rows run along -X, sweeping perpendicular to the 4 cm shadow bar
-            profile = near_lum[:, 60:68].mean(axis=1)
+            profile, far_centre = capture_cascade_scene(scene, near_cam, far_cam)
             lit_near = float(np.percentile(profile, 90))
             dark_near = float(profile.min())
             self.assertGreater(lit_near, 0.3)
@@ -104,13 +125,46 @@ class TestRasterShadows(unittest.TestCase):
             shadow_fraction = float((profile < 0.5 * lit_near).mean())
             self.assertLess(shadow_fraction, 0.35)
 
-            far_lum = far_cam.get_picture("Lighting")[..., :3].mean(axis=-1)
-            far_centre = float(far_lum[28:36, 28:36].mean())
             self.assertLess(
                 far_centre,
                 0.2 * lit_near,
                 f"cascade 2 must still cover occluders at 6 m (centre={far_centre}, lit={lit_near})",
             )
+
+    def test_fewer_directional_cascades_keep_the_outer_extent(self) -> None:
+        """shadow_cascades drops the finest cascades: a single cascade still shadows the
+        occluder 6 m away but no longer resolves the 4 cm bar. Changing the count after a
+        capture reallocates the light's shadow map in either direction."""
+        with sapien.Scene() as scene:
+            light, near_cam, far_cam = build_cascade_scene(scene)
+            for cascades in (3, 1, 2):
+                light.shadow_cascades = cascades
+                profile, far_centre = capture_cascade_scene(scene, near_cam, far_cam)
+                lit_near = float(np.percentile(profile, 90))
+                dark_near = float(profile.min())
+                self.assertLess(
+                    far_centre,
+                    0.2 * lit_near,
+                    f"{cascades} cascades must cover occluders at 6 m "
+                    f"(centre={far_centre}, lit={lit_near})",
+                )
+                if cascades == 3:
+                    self.assertGreater(lit_near, 0.3)
+                    self.assertLess(dark_near, 0.25 * lit_near)
+                if cascades == 1:
+                    # one 256 px map over 20 m has 7.8 cm texels, wider than the bar; PCF smears
+                    # its shadow across the whole near view instead
+                    self.assertGreater(
+                        dark_near,
+                        0.5 * lit_near,
+                        f"one cascade cannot resolve a 4 cm bar (dark={dark_near}, "
+                        f"lit={lit_near})",
+                    )
+
+            for invalid in (0, 4):
+                with self.assertRaises(RuntimeError):
+                    light.shadow_cascades = invalid
+            self.assertEqual(light.shadow_cascades, 2)
 
     def test_directional_pcss_penumbra_widens_with_softness_and_height(self) -> None:
         """PCSS produces hard shadows at softness=0 and height-dependent soft penumbras at

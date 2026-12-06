@@ -344,14 +344,24 @@ class RenderCudaMeshComponent(sapien.pysapien.Component):
     def cuda_vertices(self) -> sapien.pysapien.CudaArray:
         ...
 class RenderDirectionalLightComponent(RenderLightComponent):
+    shadow_cascades: int
     shadow_half_size: float
     softness: float
     def __init__(self) -> None:
+        ...
+    def get_shadow_cascades(self) -> int:
         ...
     def get_shadow_half_size(self) -> float:
         ...
     def get_softness(self) -> float:
         ...
+    def set_shadow_cascades(self, count: int) -> None:
+        """
+        Number of rasterization shadow map cascades, 1 to 3 (default 3). Cascade extents are 0.15,
+        0.40 and 1.0 times shadow_half_size; fewer cascades keep the outermost ones, so the light
+        renders fewer shadow passes into less GPU memory at coarser detail near its origin. Setup-only
+        for render system groups; ray-tracing packs ignore it.
+        """
     def set_shadow_half_size(self, size: float) -> None:
         ...
     def set_softness(self, softness: float) -> None:

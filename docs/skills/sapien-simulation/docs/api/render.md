@@ -265,15 +265,18 @@ image width/height ratio, including portrait images.
 
 | Member | Type | Use | Notes |
 |---|---|---|---|
-| `shadow_half_size` | `float` | Half-extent of directional shadow frustum (default `10.0`). | 3 cascades at `0.15x/0.40x/1.0x`; CPU real-time. |
+| `shadow_cascades` | `int` | Number of raster shadow map cascades, `1` to `3` (default `3`). | Fewer cascades keep the outermost ones (`1` = one map over `shadow_half_size`): fewer shadow passes and `shadow_map_size² × 4` bytes per cascade per scene, coarser detail near the light origin. Setup-only (raises after `RenderSystemGroup.gpu_init()`); other values raise `RuntimeError`; ignored by RT packs. |
+| `shadow_half_size` | `float` | Half-extent of directional shadow frustum (default `10.0`). | Cascades at `0.15x/0.40x/1.0x` (the last `shadow_cascades` of them); CPU real-time. |
 | `softness` | `float` | Angular light softness for raster PCSS and RT shadow jitter (default `0.0`). | CPU real-time; must be finite and non-negative. |
 
 ### Methods/properties
 
 | Member | Kind | Signature | Use | Notes |
 |---|---|---|---|---|
+| `get_shadow_cascades` | method | `get_shadow_cascades(self) -> int` |  |  |
 | `get_shadow_half_size` | method | `get_shadow_half_size(self) -> float` |  |  |
 | `get_softness` | method | `get_softness(self) -> float` |  |  |
+| `set_shadow_cascades` | method | `set_shadow_cascades(self, count: int) -> None` |  |  |
 | `set_shadow_half_size` | method | `set_shadow_half_size(self, size: float) -> None` |  |  |
 | `set_softness` | method | `set_softness(self, softness: float) -> None` |  |  |
 | `__init__` | method | `__init__(self) -> None` |  |  |

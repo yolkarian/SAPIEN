@@ -25,7 +25,7 @@ class SVRenderTarget;
 namespace scene {
 
 /** Scene-owned shadow map targets and light UBOs shared across all rasterization cameras
- *  viewing the same Scene. Directional lights allocate a kShadowCascadeCount-layer 2D array,
+ *  viewing the same Scene. Directional lights allocate a 2D array with one layer per cascade,
  *  point lights a 6-layer cubemap, and spot/textured lights a 2D depth target. */
 struct RasterShadowMaps {
   vk::Format depthFormat{vk::Format::eUndefined};
@@ -33,6 +33,7 @@ struct RasterShadowMaps {
   size_t lightBufferSize{0};
 
   std::vector<uint32_t> directionalShadowSizes;
+  std::vector<uint32_t> directionalShadowCascades;
   std::vector<uint32_t> pointShadowSizes;
   std::vector<uint32_t> spotShadowSizes;
   std::vector<uint32_t> texturedShadowSizes;
@@ -53,12 +54,14 @@ struct RasterShadowMaps {
 
   bool matches(vk::Format format, size_t bufferSize,
                std::vector<uint32_t> const &dirSizes,
+               std::vector<uint32_t> const &dirCascades,
                std::vector<uint32_t> const &ptSizes,
                std::vector<uint32_t> const &spSizes,
                std::vector<uint32_t> const &texSizes) const {
     return depthFormat == format && lightBufferSize == bufferSize &&
-           directionalShadowSizes == dirSizes && pointShadowSizes == ptSizes &&
-           spotShadowSizes == spSizes && texturedShadowSizes == texSizes;
+           directionalShadowSizes == dirSizes && directionalShadowCascades == dirCascades &&
+           pointShadowSizes == ptSizes && spotShadowSizes == spSizes &&
+           texturedShadowSizes == texSizes;
   }
 };
 

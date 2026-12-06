@@ -213,13 +213,13 @@ void ShaderPack::validateShadowArrays() {
         if (shadowBuffer->elements.contains("directionalLightBuffers")) {
           uint32_t directionalBuffers =
               shadowBuffer->elements.at("directionalLightBuffers").array.at(0);
-          if (directionalBuffers % scene::DirectionalLight::kShadowCascadeCount != 0) {
+          if (directionalBuffers % scene::DirectionalLight::kMaxShadowCascadeCount != 0) {
             throw std::runtime_error(
                 "ShadowBuffer directionalLightBuffers count must be a multiple of " +
-                std::to_string(scene::DirectionalLight::kShadowCascadeCount));
+                std::to_string(scene::DirectionalLight::kMaxShadowCascadeCount));
           }
           mMaxDirectionalShadowCount =
-              directionalBuffers / scene::DirectionalLight::kShadowCascadeCount;
+              directionalBuffers / scene::DirectionalLight::kMaxShadowCascadeCount;
         }
         if (shadowBuffer->elements.contains("spotLightBuffers")) {
           mMaxSpotShadowCount = shadowBuffer->elements.at("spotLightBuffers").array.at(0);
@@ -279,7 +279,7 @@ void ShaderPack::validateShadowArrays() {
         throw std::runtime_error(
             "samplerDirectionalLightDepths and ShadowBuffer directionalLightBuffers "
             "should have matching sizes (N vs " +
-            std::to_string(scene::DirectionalLight::kShadowCascadeCount) + "N)");
+            std::to_string(scene::DirectionalLight::kMaxShadowCascadeCount) + "N)");
       }
 
       if (maxSpotTexCount != mMaxSpotShadowCount) {
