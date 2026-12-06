@@ -980,22 +980,22 @@ void RayTracingShaderPackInstance::initSBT() {
   mMissRegion = vk::StridedDeviceAddressRegionKHR(missAddress, missStride, missSize);
   mHitRegion = vk::StridedDeviceAddressRegionKHR(hitAddress, hitStride, hitSize);
 
+  // Each region starts at its own aligned address: the hit records follow missSize, not the
+  // last miss record, which only coincide when the miss records fill their aligned region.
   uint32_t handleOffset = 0;
-  uint32_t bufferOffset = 0;
-  mSBTBuffer->upload(shaderHandleStorage.data() + handleOffset, rgenSize, bufferOffset);
+  mSBTBuffer->upload(shaderHandleStorage.data() + handleOffset, handleSize, 0);
   handleOffset += handleSize;
-  bufferOffset = rgenSize;
 
   for (uint32_t i = 0; i < missCount; ++i) {
-    mSBTBuffer->upload(shaderHandleStorage.data() + handleOffset, handleSize, bufferOffset);
+    mSBTBuffer->upload(shaderHandleStorage.data() + handleOffset, handleSize,
+                       rgenSize + i * missStride);
     handleOffset += handleSize;
-    bufferOffset += missStride;
   }
 
   for (uint32_t i = 0; i < hitCount; ++i) {
-    mSBTBuffer->upload(shaderHandleStorage.data() + handleOffset, handleSize, bufferOffset);
+    mSBTBuffer->upload(shaderHandleStorage.data() + handleOffset, handleSize,
+                       rgenSize + missSize + i * hitStride);
     handleOffset += handleSize;
-    bufferOffset += hitStride;
   }
 }
 

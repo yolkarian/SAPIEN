@@ -77,6 +77,7 @@ Release descriptions are written from reviewed commits and diffs, then passed to
 
 ### Fixed
 
+- Fixed ray-tracing packs with an odd number of miss shaders hitting the wrong hit groups: the shader binding table wrote the hit records right after the last miss record instead of at the hit region's aligned start, so with one miss shader every triangle ran the point-set hit group.
 - Fixed the `vertex_color` rasterization pack: it could not create a renderer (it declared a 64-byte `MaterialBuffer` that the renderer rejected) and now renders vertex colours.
 - Fixed the default rasterization shaders reading past their light arrays when a scene held more lights than the shader pack stored (3 directional, 10 point, 10 spot): an eleventh point light added a phantom light at the textured light's position, coloured by that light's direction. The arrays now have room for every light of the scene (see Changed).
 - Fixed image-based lighting losing all radiance above 1: environment-map prefiltering clamped every sample to [0, 1], so rough reflections of an HDR environment were darker than the environment. The prefilter now samples a filtered mip chain by sample solid angle, which keeps the energy without sparkle from small bright sources, and writes the cube map's own format.
