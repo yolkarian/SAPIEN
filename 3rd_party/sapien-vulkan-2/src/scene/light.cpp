@@ -1,5 +1,7 @@
 #include "svulkan2/scene/light.h"
 #include "svulkan2/scene/scene.h"
+#include <stdexcept>
+#include <string>
 
 namespace svulkan2 {
 namespace scene {
@@ -79,16 +81,26 @@ void DirectionalLight::setShadowParameters(float near, float far, float scaling,
   mShadowMapSize = size;
 }
 
+void DirectionalLight::setShadowCascadeCount(uint32_t count) {
+  if (count < 1 || count > kMaxShadowCascadeCount) {
+    throw std::runtime_error("directional light shadow cascade count must be from 1 to " +
+                             std::to_string(kMaxShadowCascadeCount));
+  }
+  mShadowCascadeCount = count;
+}
+
 glm::mat4 DirectionalLight::getShadowProjectionMatrix() const {
   return math::ortho(-mShadowScaling, mShadowScaling, -mShadowScaling, mShadowScaling, mShadowNear,
                      mShadowFar);
 }
 
-std::array<glm::mat4, DirectionalLight::kShadowCascadeCount>
+std::array<glm::mat4, DirectionalLight::kMaxShadowCascadeCount>
 DirectionalLight::getShadowProjectionMatrices() const {
-  std::array<glm::mat4, kShadowCascadeCount> result;
-  for (uint32_t c = 0; c < kShadowCascadeCount; ++c) {
-    float s = mShadowScaling * kShadowCascadeScales[c];
+  std::array<glm::mat4, kMaxShadowCascadeCount> result;
+  // the kept cascades are the outermost ones
+  uint32_t first = kMaxShadowCascadeCount - mShadowCascadeCount;
+  for (uint32_t c = 0; c < mShadowCascadeCount; ++c) {
+    float s = mShadowScaling * kShadowCascadeScales[first + c];
     result[c] = math::ortho(-s, s, -s, s, mShadowNear, mShadowFar);
   }
   return result;

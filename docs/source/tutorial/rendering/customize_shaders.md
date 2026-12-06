@@ -228,6 +228,25 @@ scene.add_directional_light(
 )
 ```
 
+With many small cameras, such as a `RenderCameraGroup` over hundreds of
+environments, GTAO and the directional shadow cascades are the largest costs of
+the `default` pack. Setting `ambientOcclusionStrength` to `0` on the cameras'
+`RenderConfig` skips the GTAO work, and `shadow_cascades=1` renders one shadow
+map over the light's whole `shadow_scale` instead of 3 nested ones, at a third
+of the shadow passes and memory (a 2048 map takes 16 MiB per cascade per
+scene), with coarser shadows near the light's origin:
+
+```python
+config = sapien.render.RenderConfig("default")
+config["ambientOcclusionStrength"] = 0.0
+scene.add_directional_light([1, 1, -1], [2.0, 1.9, 1.8], shadow=True, shadow_cascades=1)
+```
+
+On an RTX 3090, 256 environments with one shadowed directional light and
+128×128 cameras take 22 ms per frame with the defaults, 17.4 ms with one
+cascade and 14 ms with both changes. 1024 environments at `shadow_map_size=2048`
+need 48 GiB of shadow maps with 3 cascades and fit in 24 GiB only with one.
+
 `RenderMaterial()` defaults to a neutral white dielectric with `specular_weight=1.0`,
 `ior=1.5` (a normal-incidence reflectance of 0.04) and `roughness=0.45`, so adding a color or
 color texture retains a useful PBR response. Primitive visuals that omit a material use a
@@ -303,11 +322,13 @@ shadow-map arrays of the pack. The `NUM_TEXTURED_LIGHT_SHADOWS` textured lights
 follow the `NUM_SPOT_LIGHTS` spot lights in `SpotLights`.
 `common/raster_lighting.glsl` sums the direct light of all of them
 (`sapienAddDirectLighting`) for the passes of the built-in packs. Each
-shadow-casting directional light uses 3 concentric shadow cascades stored in a
-`sampler2DArray` (`samplerDirectionalLightDepths[N]`) with `3 * N` entries in
-`ShadowBuffer.directionalLightBuffers`, matching point lights' `samplerCube` and
-`6 * N` entries in `pointLightBuffers`; shadow maps are owned by the scene and
-shared across cameras.
+shadow-casting directional light uses 1 to 3 concentric shadow cascades (its
+`shadow_cascades`, default 3), one layer each of a `sampler2DArray`
+(`samplerDirectionalLightDepths[N]`). `ShadowBuffer.directionalLightBuffers`
+keeps 3 entries per light, of which the first `shadow_cascades` are written,
+finest first; a shader reads the count with `textureSize(sampler, 0).z`. This
+matches point lights' `samplerCube` and `6 * N` entries in `pointLightBuffers`;
+shadow maps are owned by the scene and shared across cameras.
 
 When writing a custom shader pack, keep these names and layouts compatible with
 the renderer code or copy and modify the provided include files.

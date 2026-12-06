@@ -850,6 +850,7 @@ void Renderer::prepareRender(scene::Camera &camera) {
 
     mPointLightShadowSizes.clear();
     mDirectionalLightShadowSizes.clear();
+    mDirectionalLightShadowCascades.clear();
     mSpotLightShadowSizes.clear();
     mTexturedLightShadowSizes.clear();
 
@@ -861,6 +862,7 @@ void Renderer::prepareRender(scene::Camera &camera) {
     for (auto l : directionalLights) {
       if (l->isShadowEnabled()) {
         mDirectionalLightShadowSizes.push_back(l->getShadowMapSize());
+        mDirectionalLightShadowCascades.push_back(l->getShadowCascadeCount());
       }
     }
     for (auto l : spotLights) {
@@ -921,8 +923,9 @@ void Renderer::prepareRender(scene::Camera &camera) {
       auto activeShadowMaps = mScene->getRasterShadowMaps(mConfig->depthFormat);
       if (!mShadowMaps || mShadowMaps != activeShadowMaps ||
           !mShadowMaps->matches(mConfig->depthFormat, lightBufferLayout->size,
-                                mDirectionalLightShadowSizes, mPointLightShadowSizes,
-                                mSpotLightShadowSizes, mTexturedLightShadowSizes)) {
+                                mDirectionalLightShadowSizes, mDirectionalLightShadowCascades,
+                                mPointLightShadowSizes, mSpotLightShadowSizes,
+                                mTexturedLightShadowSizes)) {
         mRequiresRebuild = true;
       }
     }

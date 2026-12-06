@@ -481,6 +481,7 @@ std::shared_ptr<RasterShadowMaps> Scene::getRasterShadowMaps(vk::Format depthFor
 std::shared_ptr<RasterShadowMaps>
 Scene::getOrCreateRasterShadowMaps(vk::Format depthFormat, size_t lightBufferSize) {
   std::vector<uint32_t> dirSizes;
+  std::vector<uint32_t> dirCascades;
   std::vector<uint32_t> ptSizes;
   std::vector<uint32_t> spSizes;
   std::vector<uint32_t> texSizes;
@@ -488,6 +489,7 @@ Scene::getOrCreateRasterShadowMaps(vk::Format depthFormat, size_t lightBufferSiz
   for (auto *l : getDirectionalLights()) {
     if (l->isShadowEnabled()) {
       dirSizes.push_back(l->getShadowMapSize());
+      dirCascades.push_back(l->getShadowCascadeCount());
     }
   }
   for (auto *l : getPointLights()) {
@@ -506,7 +508,8 @@ Scene::getOrCreateRasterShadowMaps(vk::Format depthFormat, size_t lightBufferSiz
 
   auto it = mRasterShadowMaps.find(depthFormat);
   if (it != mRasterShadowMaps.end() && it->second &&
-      it->second->matches(depthFormat, lightBufferSize, dirSizes, ptSizes, spSizes, texSizes)) {
+      it->second->matches(depthFormat, lightBufferSize, dirSizes, dirCascades, ptSizes, spSizes,
+                          texSizes)) {
     return it->second;
   }
 
@@ -515,6 +518,7 @@ Scene::getOrCreateRasterShadowMaps(vk::Format depthFormat, size_t lightBufferSiz
   maps->sceneVersion = mVersion;
   maps->lightBufferSize = lightBufferSize;
   maps->directionalShadowSizes = std::move(dirSizes);
+  maps->directionalShadowCascades = std::move(dirCascades);
   maps->pointShadowSizes = std::move(ptSizes);
   maps->spotShadowSizes = std::move(spSizes);
   maps->texturedShadowSizes = std::move(texSizes);
@@ -539,13 +543,14 @@ Scene::getOrCreateRasterShadowMaps(vk::Format depthFormat, size_t lightBufferSiz
           0.f, 0.f, vk::BorderColor::eFloatOpaqueWhite));
     };
 
-    // 1. Directional lights: kShadowCascadeCount-layer 2D array per shadow-casting light
-    for (uint32_t size : maps->directionalShadowSizes) {
-      constexpr uint32_t kCascades = DirectionalLight::kShadowCascadeCount;
+    // 1. Directional lights: 2D array with one layer per cascade per shadow-casting light
+    for (size_t lightIdx = 0; lightIdx < maps->directionalShadowSizes.size(); ++lightIdx) {
+      uint32_t size = maps->directionalShadowSizes[lightIdx];
+      uint32_t cascades = maps->directionalShadowCascades[lightIdx];
       auto image = std::make_shared<core::Image>(
           *mContext, vk::ImageType::e2D, vk::Extent3D{size, size, 1}, depthFormat,
           vk::ImageUsageFlagBits::eDepthStencilAttachment | vk::ImageUsageFlagBits::eSampled,
-          VmaMemoryUsage::VMA_MEMORY_USAGE_GPU_ONLY, vk::SampleCountFlagBits::e1, 1, kCascades);
+          VmaMemoryUsage::VMA_MEMORY_USAGE_GPU_ONLY, vk::SampleCountFlagBits::e1, 1, cascades);
       image->transitionLayout(commandBuffer.get(), vk::ImageLayout::eUndefined,
                               vk::ImageLayout::eShaderReadOnlyOptimal, {},
                               vk::AccessFlagBits::eShaderRead,
@@ -554,13 +559,13 @@ Scene::getOrCreateRasterShadowMaps(vk::Format depthFormat, size_t lightBufferSiz
 
       vk::ImageViewCreateInfo readViewInfo(
           {}, image->getVulkanImage(), vk::ImageViewType::e2DArray, depthFormat, componentMapping,
-          vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eDepth, 0, 1, 0, kCascades));
+          vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eDepth, 0, 1, 0, cascades));
       auto readView = mContext->getDevice().createImageViewUnique(readViewInfo);
       maps->directionalReadTargets.push_back(std::make_shared<resource::SVRenderTarget>(
           mContext, "DirectionalShadow", size, size, image, std::move(readView),
           makeShadowSampler()));
 
-      for (uint32_t cascade = 0; cascade < kCascades; ++cascade) {
+      for (uint32_t cascade = 0; cascade < cascades; ++cascade) {
         vk::ImageViewCreateInfo writeViewInfo(
             {}, image->getVulkanImage(), vk::ImageViewType::e2D, depthFormat, componentMapping,
             vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eDepth, 0, 1, cascade, 1));
@@ -676,7 +681,7 @@ Scene::getOrCreateRasterShadowMaps(vk::Format depthFormat, size_t lightBufferSiz
 
 void Scene::uploadShadowToDevice(core::Buffer &shadowBuffer, RasterShadowMaps &shadowMaps,
                                  StructDataLayout const &shadowLayout) {
-  constexpr uint32_t kCascades = DirectionalLight::kShadowCascadeCount;
+  constexpr uint32_t kCascades = DirectionalLight::kMaxShadowCascadeCount;
 
   uint32_t maxNumDirectionalLightShadows =
       shadowLayout.elements.at("directionalLightBuffers").array.at(0) / kCascades;
@@ -705,17 +710,22 @@ void Scene::uploadShadowToDevice(core::Buffer &shadowBuffer, RasterShadowMaps &s
       }
       numDirectionalLightShadows++;
 
+      // the light's buffers start at kCascades * its index; the slots past its cascade count
+      // stay unused, and shaders read the count from the shadow map's layer count
+      size_t base = directionalLightShadowData.size();
+      directionalLightShadowData.resize(base + kCascades);
       auto modelMat = l->getTransform().worldModelMatrix;
       auto viewMat = glm::affineInverse(modelMat);
       auto projMats = l->getShadowProjectionMatrices();
-      for (uint32_t c = 0; c < kCascades; ++c) {
-        directionalLightShadowData.push_back({.viewMatrix = viewMat,
-                                              .viewMatrixInverse = modelMat,
-                                              .projectionMatrix = projMats[c],
-                                              .projectionMatrixInverse = glm::inverse(projMats[c]),
-                                              .width = static_cast<int>(l->getShadowMapSize()),
-                                              .height = static_cast<int>(l->getShadowMapSize())});
-        allLightData.push_back(directionalLightShadowData.back());
+      for (uint32_t c = 0; c < l->getShadowCascadeCount(); ++c) {
+        directionalLightShadowData[base + c] = {
+            .viewMatrix = viewMat,
+            .viewMatrixInverse = modelMat,
+            .projectionMatrix = projMats[c],
+            .projectionMatrixInverse = glm::inverse(projMats[c]),
+            .width = static_cast<int>(l->getShadowMapSize()),
+            .height = static_cast<int>(l->getShadowMapSize())};
+        allLightData.push_back(directionalLightShadowData[base + c]);
       }
     }
     if (!directionalLightShadowData.empty()) {

@@ -45,6 +45,7 @@ class Renderer : public RendererBase {
   // shadow targets (scene-owned, shared across cameras) =====
   std::vector<uint32_t> mPointLightShadowSizes{};
   std::vector<uint32_t> mDirectionalLightShadowSizes{};
+  std::vector<uint32_t> mDirectionalLightShadowCascades{};
   std::vector<uint32_t> mSpotLightShadowSizes{};
   std::vector<uint32_t> mTexturedLightShadowSizes{};
 

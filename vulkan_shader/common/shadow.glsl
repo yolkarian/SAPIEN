@@ -1,6 +1,7 @@
 #ifndef SAPIEN_SHADOW_GLSL
 #define SAPIEN_SHADOW_GLSL
 
+// ShadowBuffer slots per directional light: its 1 to 3 cascades use the first ones
 const int SAPIEN_DIRECTIONAL_SHADOW_CASCADES = 3;
 
 vec3 project(mat4 proj, vec3 point) {
@@ -105,50 +106,60 @@ float sapienDirectionalCascadeShadow(sampler2DArray shadowArray, int cascade, ve
   return visibility / float(PCF_SAMPLE_COUNT);
 }
 
-// Sample a 3-cascade directional shadow map array, selecting the finest cascade covering the
-// receiver and smoothly blending across cascade borders.
+// Sample a directional shadow map array with one layer per cascade (1 to 3, finest first),
+// selecting the finest cascade covering the receiver and smoothly blending across cascade
+// borders. view/proj pairs past the layer count are not read.
 float sapienDirectionalShadow(sampler2DArray shadowArray,
                               mat4 view0, mat4 proj0,
                               mat4 view1, mat4 proj1,
                               mat4 view2, mat4 proj2,
                               vec4 worldPos, vec3 worldNormal,
                               float softness, vec2 fragCoord) {
-  vec3 c0 = (proj0 * (view0 * worldPos)).xyz;
-  c0.xy = c0.xy * 0.5 + 0.5;
-  float edge0 = max(abs(c0.x - 0.5), abs(c0.y - 0.5));
-  if (edge0 < 0.49 && c0.z > 0.0 && c0.z < 1.0) {
-    float v0 = sapienDirectionalCascadeShadow(shadowArray, 0, c0, view0, proj0, worldNormal,
-                                              softness, fragCoord);
-    if (edge0 > 0.42) {
-      vec3 c1 = (proj1 * (view1 * worldPos)).xyz;
-      c1.xy = c1.xy * 0.5 + 0.5;
+  int cascades = textureSize(shadowArray, 0).z;
+  if (cascades > 1) {
+    vec3 c0 = (proj0 * (view0 * worldPos)).xyz;
+    c0.xy = c0.xy * 0.5 + 0.5;
+    float edge0 = max(abs(c0.x - 0.5), abs(c0.y - 0.5));
+    if (edge0 < 0.49 && c0.z > 0.0 && c0.z < 1.0) {
+      float v0 = sapienDirectionalCascadeShadow(shadowArray, 0, c0, view0, proj0, worldNormal,
+                                                softness, fragCoord);
+      if (edge0 > 0.42) {
+        vec3 c1 = (proj1 * (view1 * worldPos)).xyz;
+        c1.xy = c1.xy * 0.5 + 0.5;
+        float v1 = sapienDirectionalCascadeShadow(shadowArray, 1, c1, view1, proj1,
+                                                  worldNormal, softness, fragCoord);
+        return mix(v0, v1, smoothstep(0.42, 0.49, edge0));
+      }
+      return v0;
+    }
+  }
+
+  if (cascades > 2) {
+    vec3 c1 = (proj1 * (view1 * worldPos)).xyz;
+    c1.xy = c1.xy * 0.5 + 0.5;
+    float edge1 = max(abs(c1.x - 0.5), abs(c1.y - 0.5));
+    if (edge1 < 0.49 && c1.z > 0.0 && c1.z < 1.0) {
       float v1 = sapienDirectionalCascadeShadow(shadowArray, 1, c1, view1, proj1, worldNormal,
                                                 softness, fragCoord);
-      return mix(v0, v1, smoothstep(0.42, 0.49, edge0));
+      if (edge1 > 0.42) {
+        vec3 c2 = (proj2 * (view2 * worldPos)).xyz;
+        c2.xy = c2.xy * 0.5 + 0.5;
+        float v2 = sapienDirectionalCascadeShadow(shadowArray, 2, c2, view2, proj2,
+                                                  worldNormal, softness, fragCoord);
+        return mix(v1, v2, smoothstep(0.42, 0.49, edge1));
+      }
+      return v1;
     }
-    return v0;
   }
 
-  vec3 c1 = (proj1 * (view1 * worldPos)).xyz;
-  c1.xy = c1.xy * 0.5 + 0.5;
-  float edge1 = max(abs(c1.x - 0.5), abs(c1.y - 0.5));
-  if (edge1 < 0.49 && c1.z > 0.0 && c1.z < 1.0) {
-    float v1 = sapienDirectionalCascadeShadow(shadowArray, 1, c1, view1, proj1, worldNormal,
-                                              softness, fragCoord);
-    if (edge1 > 0.42) {
-      vec3 c2 = (proj2 * (view2 * worldPos)).xyz;
-      c2.xy = c2.xy * 0.5 + 0.5;
-      float v2 = sapienDirectionalCascadeShadow(shadowArray, 2, c2, view2, proj2, worldNormal,
-                                                softness, fragCoord);
-      return mix(v1, v2, smoothstep(0.42, 0.49, edge1));
-    }
-    return v1;
-  }
-
-  vec3 c2 = (proj2 * (view2 * worldPos)).xyz;
-  c2.xy = c2.xy * 0.5 + 0.5;
-  return sapienDirectionalCascadeShadow(shadowArray, 2, c2, view2, proj2, worldNormal,
-                                        softness, fragCoord);
+  // the coarsest cascade covers the light's whole shadow extent
+  int last = cascades - 1;
+  mat4 viewLast = last == 0 ? view0 : (last == 1 ? view1 : view2);
+  mat4 projLast = last == 0 ? proj0 : (last == 1 ? proj1 : proj2);
+  vec3 cLast = (projLast * (viewLast * worldPos)).xyz;
+  cLast.xy = cLast.xy * 0.5 + 0.5;
+  return sapienDirectionalCascadeShadow(shadowArray, last, cLast, viewLast, projLast,
+                                        worldNormal, softness, fragCoord);
 }
 
 // Perspective 2D shadow map (spot and textured lights) with receiver slope bias and optional PCSS

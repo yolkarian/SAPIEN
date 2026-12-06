@@ -39,6 +39,7 @@ void SapienRenderDirectionalLightComponent::onAddToScene(Scene &scene) {
   mDirectionalLight->setSoftness(mSoftness);
   mDirectionalLight->enableShadow(mShadowEnabled);
   mDirectionalLight->setShadowParameters(mShadowNear, mShadowFar, mShadowHalfSize, mShadowMapSize);
+  mDirectionalLight->setShadowCascadeCount(mShadowCascades);
   system->registerComponent(
       std::static_pointer_cast<SapienRenderLightComponent>(shared_from_this()));
 }
@@ -239,6 +240,22 @@ void SapienRenderLightComponent::setShadowMapSize(uint32_t size) {
   markLightStateDirty();
 }
 
+void SapienRenderDirectionalLightComponent::setShadowCascades(uint32_t count) {
+  checkSetupMutable("set directional light shadow cascades");
+  constexpr uint32_t kMaxCascades = svulkan2::scene::DirectionalLight::kMaxShadowCascadeCount;
+  if (count < 1 || count > kMaxCascades) {
+    throw std::runtime_error("directional light shadow cascades must be from 1 to " +
+                             std::to_string(kMaxCascades));
+  }
+  if (mShadowCascades == count) {
+    return;
+  }
+  prepareLightResourceUpdate();
+  mShadowCascades = count;
+  internalApplyShadowParameters();
+  markLightStateDirty();
+}
+
 void SapienRenderTexturedLightComponent::setTexture(
     std::shared_ptr<SapienRenderTexture2D> texture) {
   checkSetupMutable("set textured-light texture");
@@ -403,6 +420,7 @@ void SapienRenderDirectionalLightComponent::internalApplyShadowParameters() {
   if (mDirectionalLight) {
     mDirectionalLight->setShadowParameters(mShadowNear, mShadowFar, mShadowHalfSize,
                                            mShadowMapSize);
+    mDirectionalLight->setShadowCascadeCount(mShadowCascades);
   }
 }
 void SapienRenderSpotLightComponent::internalApplyShadowParameters() {

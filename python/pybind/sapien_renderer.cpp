@@ -1668,6 +1668,15 @@ Color, FOV, shape, and shadow near/far/half-size stay CPU real-time in both mode
       .def("get_shadow_half_size", &SapienRenderDirectionalLightComponent::getShadowHalfSize)
       .def("set_shadow_half_size", &SapienRenderDirectionalLightComponent::setShadowHalfSize,
            py::arg("size"))
+      .def_property("shadow_cascades", &SapienRenderDirectionalLightComponent::getShadowCascades,
+                    &SapienRenderDirectionalLightComponent::setShadowCascades)
+      .def("get_shadow_cascades", &SapienRenderDirectionalLightComponent::getShadowCascades)
+      .def("set_shadow_cascades", &SapienRenderDirectionalLightComponent::setShadowCascades,
+           py::arg("count"), R"doc(
+Number of rasterization shadow map cascades, 1 to 3 (default 3). Cascade extents are 0.15,
+0.40 and 1.0 times shadow_half_size; fewer cascades keep the outermost ones, so the light
+renders fewer shadow passes into less GPU memory at coarser detail near its origin. Setup-only
+for render system groups; ray-tracing packs ignore it.)doc")
       .def_property("softness", &SapienRenderDirectionalLightComponent::getSoftness,
                     &SapienRenderDirectionalLightComponent::setSoftness)
       .def("get_softness", &SapienRenderDirectionalLightComponent::getSoftness)
