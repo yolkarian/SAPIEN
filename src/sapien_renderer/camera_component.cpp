@@ -12,13 +12,6 @@
 #include <svulkan2/renderer/renderer_base.h>
 #include <svulkan2/renderer/rt_renderer.h>
 
-#ifdef near
-#undef near
-#endif
-#ifdef far
-#undef far
-#endif
-
 namespace sapien {
 namespace sapien_renderer {
 
@@ -90,8 +83,11 @@ struct SapienRenderCameraInternal {
       mSemaphore = mContext->createTimelineSemaphore(mFrameCounter);
     }
     waitForRender();
-    mFrameCounter++;
-    mRenderer->render(*mCamera, {}, {}, {}, mSemaphore.get(), mFrameCounter);
+    // advance only after the render submitted its signal: one that threw (e.g. too many lights)
+    // signals nothing, and the next wait for its value would never return
+    uint64_t next = mFrameCounter + 1;
+    mRenderer->render(*mCamera, {}, {}, {}, mSemaphore.get(), next);
+    mFrameCounter = next;
   }
 
   std::vector<std::string> getImageNames() const {
@@ -118,12 +114,13 @@ struct SapienRenderCameraInternal {
     checkHasRenderer("get a picture");
     waitForRender();
     auto &image = mRenderer->getRenderImage(name);
+    auto extent = image.getExtent();
     vk::Format format = image.getFormat();
     uint32_t formatSize = svulkan2::getFormatSize(format);
-    size_t size = mWidth * mHeight * formatSize;
+    size_t size = extent.width * extent.height * formatSize;
     mImageBuffers[name].resize(size);
     image.download(mImageBuffers[name].data(), size);
-    return SapienRenderImageCpu(mWidth, mHeight, format, mImageBuffers[name].data());
+    return SapienRenderImageCpu(extent.width, extent.height, format, mImageBuffers[name].data());
   }
 
   SapienRenderImageCuda getImageCuda(std::string const &name) {
@@ -158,7 +155,7 @@ struct SapienRenderCameraInternal {
     mCommandBuffer->end();
     context->getQueue().submitAndWait(mCommandBuffer.get());
 
-    return SapienRenderImageCuda(mWidth, mHeight, format, buffer->getCudaPtr(),
+    return SapienRenderImageCuda(extent.width, extent.height, format, buffer->getCudaPtr(),
                                  buffer->getCudaDeviceId());
 #else
     throw std::runtime_error("sapien is not copmiled with CUDA support");
@@ -487,6 +484,9 @@ void SapienRenderCameraComponent::takePicture() {
         "RenderCameraGroup.take_picture() and read RenderCameraGroup.get_picture_cuda(name) "
         "instead.");
   }
+  // Wait for any previous capture before refreshRenderScene() may call setScene() and drop
+  // resources (such as shared shadow-map references) still in flight.
+  mCamera->waitForRender();
   refreshRenderScene();
   mCamera->takePicture();
   mUpdatedWithoutTakingPicture = false;
@@ -566,13 +566,6 @@ Mat3 SapienRenderCameraComponent::getIntrinsicMatrix() const {
   mat(1, 2) = getPrincipalPointY();
   mat(0, 1) = getSkew();
   return mat;
-
-  // TODO: support ortho, check if the following is right
-  // Mat3 mat = Mat3::Identity();
-  // mat(0, 0) = getWidth() / (getOrthoRight() - getOrthoLeft());
-  // mat(1, 1) = getHeight() / (getOrthoTop() - getOrthoBottom());
-  // mat(0, 2) = getOrthoLeft() / (getOrthoLeft() - getOrthoRight());
-  // mat(1, 2) = getOrthoTop() / (getOrthoTop() - getOrthoBottom());
 }
 Mat34 SapienRenderCameraComponent::getExtrinsicMatrix() const {
   Mat34 ros2cv;
@@ -735,6 +728,8 @@ void SapienRenderCameraComponent::internalReleaseGpuOwnership(void const *owner)
     renderer.setExecutionMode(svulkan2::renderer::RenderExecutionMode::eCpuManaged);
     if (auto raster = dynamic_cast<svulkan2::renderer::Renderer *>(&renderer)) {
       raster->setExternalTransformUpdatesEnabled(false);
+      raster->setGroupedSingleSubmit(false);
+      raster->setRequestedTargets({});
     } else if (auto rt = dynamic_cast<svulkan2::renderer::RTRenderer *>(&renderer)) {
       rt->setExternalCameraUpdatesEnabled(false);
       rt->setExternalTransformUpdatesEnabled(false);

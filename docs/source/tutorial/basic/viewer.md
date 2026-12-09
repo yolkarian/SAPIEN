@@ -134,8 +134,10 @@ The current viewer uses SAPIEN 3's entity/component model.
   it shows an explicit notice instead; use GPU contact queries in application
   code.
 - `Settings` exposes scene-level PhysX settings such as timestep and gravity.
-- `Render` exposes renderer options including shader pack, denoiser, samples
-  per pixel, ray depth, focal plane, and aperture.
+- `Render` exposes renderer options including shader pack, denoiser (when using
+  a ray-tracing pack), and the active pack's uniform parameters from `pack.json`
+  (such as exposure, tone mapper, AO, or RT samples per pixel, ray depth, focal
+  plane, and aperture).
 
 Under PhysX GPU, the `Entity` pose and `Articulation` qpos/drive-target rows are
 read on demand for only the selected object and cached for the submitted

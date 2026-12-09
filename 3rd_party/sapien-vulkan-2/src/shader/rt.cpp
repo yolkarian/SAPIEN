@@ -218,11 +218,9 @@ RayTracingShaderPack::RayTracingShaderPack(std::string const &shaderDir,
         cameraRmissFile.string(), vk::ShaderStageFlagBits::eMissKHR, defines));
   }
 
-  {
-    auto shadowRmissFile = path / "shadow.rmiss";
-    if (!fs::exists(shadowRmissFile)) {
-      throw std::runtime_error("ray tracing shader directory must contain shadow.rmiss");
-    }
+  // Optional miss shader 1, for packs that trace shadow rays through the pipeline. The built-in
+  // packs trace them as ray queries and have none.
+  if (auto shadowRmissFile = path / "shadow.rmiss"; fs::exists(shadowRmissFile)) {
     mMissGroupParsers.push_back({"shadow", std::make_unique<RayTracingStageParser>()});
     allParsers.push_back(mMissGroupParsers.back().miss.get());
     futures.push_back(mMissGroupParsers.back().miss->loadFileAsync(
@@ -437,19 +435,6 @@ RayTracingShaderPack::RayTracingShaderPack(std::string const &shaderDir,
   }
 }
 
-StructDataLayout const &RayTracingShaderPack::getMaterialBufferLayout() const {
-  for (auto &[sid, set] : getResources()) {
-    if (set.type == UniformBindingType::eRTScene) {
-      for (auto &[bid, binding] : set.bindings) {
-        if (binding.name == "Materials") {
-          return *set.buffers.at(binding.arrayIndex)->elements.begin()->second.member;
-        }
-      }
-    }
-  }
-  throw std::runtime_error("failed to retrieve material buffer in shader");
-}
-
 StructDataLayout const &RayTracingShaderPack::getObjectBufferLayout() const {
   for (auto &[sid, set] : getResources()) {
     if (set.type == UniformBindingType::eRTScene) {
@@ -461,19 +446,6 @@ StructDataLayout const &RayTracingShaderPack::getObjectBufferLayout() const {
     }
   }
   throw std::runtime_error("failed to retrieve object buffer in shader");
-}
-
-StructDataLayout const &RayTracingShaderPack::getTextureIndexBufferLayout() const {
-  for (auto &[sid, set] : getResources()) {
-    if (set.type == UniformBindingType::eRTScene) {
-      for (auto &[bid, binding] : set.bindings) {
-        if (binding.name == "TextureIndices") {
-          return *set.buffers.at(binding.arrayIndex)->elements.begin()->second.member;
-        }
-      }
-    }
-  }
-  throw std::runtime_error("failed to retrieve texture index buffer in shader");
 }
 
 StructDataLayout const &RayTracingShaderPack::getGeometryInstanceBufferLayout() const {
@@ -742,85 +714,36 @@ RayTracingShaderPackInstance::RayTracingShaderPackInstance(std::shared_ptr<core:
 
 static vk::UniqueDescriptorSetLayout
 createSceneDescriptorSetLayout(vk::Device device, DescriptorSetDescription const &description,
-                               uint32_t maxMeshes, uint32_t maxMaterials, uint32_t maxTextures,
-                               uint32_t maxPointSets) {
+                               uint32_t maxMeshes, uint32_t maxTextures, uint32_t maxPointSets) {
+  auto const hitStages =
+      vk::ShaderStageFlagBits::eAnyHitKHR | vk::ShaderStageFlagBits::eClosestHitKHR;
   std::vector<vk::DescriptorSetLayoutBinding> bindings;
-  std::vector<vk::DescriptorBindingFlags> bindingFlags;
-  for (uint32_t bid = 0; bid < description.bindings.size(); ++bid) {
-    switch (description.bindings.at(bid).type) {
+  // a binding number the shaders do not declare is left out of the layout
+  for (auto const &[bid, binding] : description.bindings) {
+    switch (binding.type) {
     case vk::DescriptorType::eAccelerationStructureKHR:
-      bindings.push_back({
-          bid,
-          vk::DescriptorType::eAccelerationStructureKHR,
-          1,
-          vk::ShaderStageFlagBits::eRaygenKHR | vk::ShaderStageFlagBits::eClosestHitKHR,
-      });
-      bindingFlags.push_back({});
+      bindings.push_back({bid, binding.type, 1,
+                          vk::ShaderStageFlagBits::eRaygenKHR |
+                              vk::ShaderStageFlagBits::eClosestHitKHR});
       break;
-
     case vk::DescriptorType::eStorageBuffer:
-      if (description.bindings.at(bid).name == "Materials") {
+      if (binding.name == "Vertices" || binding.name == "Indices") {
+        bindings.push_back({bid, binding.type, maxMeshes, hitStages});
+      } else if (binding.name == "Points") {
+        bindings.push_back({bid, binding.type, maxPointSets,
+                            hitStages | vk::ShaderStageFlagBits::eIntersectionKHR});
+      } else if (binding.dim == 0) {
         bindings.push_back(
-            {bid,
-             vk::DescriptorType::eStorageBuffer,
-             maxMaterials,
-             vk::ShaderStageFlagBits::eAnyHitKHR | vk::ShaderStageFlagBits::eClosestHitKHR,
-             {}});
-        bindingFlags.push_back({});
-      } else if (description.bindings.at(bid).name == "Vertices" ||
-                 description.bindings.at(bid).name == "Indices") {
-        bindings.push_back(
-            {bid,
-             vk::DescriptorType::eStorageBuffer,
-             maxMeshes,
-             vk::ShaderStageFlagBits::eAnyHitKHR | vk::ShaderStageFlagBits::eClosestHitKHR,
-             {}});
-        bindingFlags.push_back({});
-      }
-
-      else if (description.bindings.at(bid).name == "Points") {
-        bindings.push_back({bid,
-                            vk::DescriptorType::eStorageBuffer,
-                            maxPointSets,
-                            vk::ShaderStageFlagBits::eAnyHitKHR |
-                                vk::ShaderStageFlagBits::eClosestHitKHR |
-                                vk::ShaderStageFlagBits::eIntersectionKHR,
-                            {}});
-        bindingFlags.push_back({});
-
-      } else if (description.bindings.at(bid).dim == 0) {
-        bindings.push_back({bid,
-                            vk::DescriptorType::eStorageBuffer,
-                            1,
-                            vk::ShaderStageFlagBits::eAnyHitKHR |
-                                vk::ShaderStageFlagBits::eClosestHitKHR |
-                                vk::ShaderStageFlagBits::eIntersectionKHR,
-                            {}});
-        bindingFlags.push_back({});
+            {bid, binding.type, 1, hitStages | vk::ShaderStageFlagBits::eIntersectionKHR});
       } else {
-        throw std::runtime_error("unrecognized storage buffer " +
-                                 description.bindings.at(bid).name);
+        throw std::runtime_error("unrecognized storage buffer " + binding.name);
       }
       break;
-
     case vk::DescriptorType::eCombinedImageSampler:
-      if (description.bindings.at(bid).name == "textures") {
-        bindings.push_back(
-            {bid,
-             vk::DescriptorType::eCombinedImageSampler,
-             maxTextures,
-             vk::ShaderStageFlagBits::eAnyHitKHR | vk::ShaderStageFlagBits::eClosestHitKHR,
-             {}});
-        bindingFlags.push_back({});
+      if (binding.name == "textures") {
+        bindings.push_back({bid, binding.type, maxTextures, hitStages});
       } else {
-        bindings.push_back({
-            bid,
-            vk::DescriptorType::eCombinedImageSampler,
-            1,
-            vk::ShaderStageFlagBits::eAnyHitKHR | vk::ShaderStageFlagBits::eClosestHitKHR |
-                vk::ShaderStageFlagBits::eMissKHR,
-        });
-        bindingFlags.push_back({});
+        bindings.push_back({bid, binding.type, 1, hitStages | vk::ShaderStageFlagBits::eMissKHR});
       }
       break;
     default:
@@ -828,11 +751,14 @@ createSceneDescriptorSetLayout(vk::Device device, DescriptorSetDescription const
                                "allowed in the scene descriptor set");
     }
   }
-  vk::DescriptorSetLayoutBindingFlagsCreateInfo flagInfo(bindingFlags);
-  vk::DescriptorSetLayoutCreateInfo layoutInfo({}, bindings);
-  layoutInfo.setPNext(&flagInfo);
-  return device.createDescriptorSetLayoutUnique(layoutInfo);
+  return device.createDescriptorSetLayoutUnique(vk::DescriptorSetLayoutCreateInfo({}, bindings));
 }
+
+// the stages that write a camera's outputs: the ray generation shader, and the closest-hit and
+// miss shaders that find the surface a camera sample sees (its geometric AOVs)
+static constexpr vk::ShaderStageFlags kCameraOutputStages = vk::ShaderStageFlagBits::eRaygenKHR |
+                                                            vk::ShaderStageFlagBits::eClosestHitKHR |
+                                                            vk::ShaderStageFlagBits::eMissKHR;
 
 static vk::UniqueDescriptorSetLayout
 createCameraDescriptorSetLayout(vk::Device device, DescriptorSetDescription const &description) {
@@ -843,19 +769,18 @@ createCameraDescriptorSetLayout(vk::Device device, DescriptorSetDescription cons
     throw std::runtime_error("CameraBuffer must be uniform buffer");
   }
   vk::DescriptorSetLayoutBinding binding(0, vk::DescriptorType::eUniformBuffer, 1,
-                                         vk::ShaderStageFlagBits::eRaygenKHR);
+                                         kCameraOutputStages);
   return device.createDescriptorSetLayoutUnique(vk::DescriptorSetLayoutCreateInfo({}, binding));
 }
 
 static vk::UniqueDescriptorSetLayout
 createOutputDescriptorSetLayout(vk::Device device, DescriptorSetDescription const &description) {
   std::vector<vk::DescriptorSetLayoutBinding> bindings;
-  for (uint32_t bid = 0; bid < description.bindings.size(); ++bid) {
-    if (description.bindings.at(bid).type != vk::DescriptorType::eStorageImage) {
+  for (auto const &[bid, binding] : description.bindings) {
+    if (binding.type != vk::DescriptorType::eStorageImage) {
       throw std::runtime_error("Only storage images are allowed in the output descriptor set");
     }
-    bindings.push_back(
-        {bid, vk::DescriptorType::eStorageImage, 1, vk::ShaderStageFlagBits::eRaygenKHR});
+    bindings.push_back({bid, vk::DescriptorType::eStorageImage, 1, kCameraOutputStages});
   }
   return device.createDescriptorSetLayoutUnique(vk::DescriptorSetLayoutCreateInfo({}, bindings));
 }
@@ -884,8 +809,8 @@ void RayTracingShaderPackInstance::initPipeline() {
     auto &set = mShaderPack->getResources().at(sid);
     switch (set.type) {
     case UniformBindingType::eRTScene:
-      mSceneSetLayout = createSceneDescriptorSetLayout(
-          device, set, mDesc.maxMeshes, mDesc.maxMaterials, mDesc.maxTextures, mDesc.maxPointSets);
+      mSceneSetLayout = createSceneDescriptorSetLayout(device, set, mDesc.maxMeshes,
+                                                       mDesc.maxTextures, mDesc.maxPointSets);
       descriptorSetLayouts.push_back(mSceneSetLayout.get());
       break;
     case UniformBindingType::eRTOutput:
@@ -1058,22 +983,22 @@ void RayTracingShaderPackInstance::initSBT() {
   mMissRegion = vk::StridedDeviceAddressRegionKHR(missAddress, missStride, missSize);
   mHitRegion = vk::StridedDeviceAddressRegionKHR(hitAddress, hitStride, hitSize);
 
+  // Each region starts at its own aligned address: the hit records follow missSize, not the
+  // last miss record, which only coincide when the miss records fill their aligned region.
   uint32_t handleOffset = 0;
-  uint32_t bufferOffset = 0;
-  mSBTBuffer->upload(shaderHandleStorage.data() + handleOffset, rgenSize, bufferOffset);
+  mSBTBuffer->upload(shaderHandleStorage.data() + handleOffset, handleSize, 0);
   handleOffset += handleSize;
-  bufferOffset = rgenSize;
 
   for (uint32_t i = 0; i < missCount; ++i) {
-    mSBTBuffer->upload(shaderHandleStorage.data() + handleOffset, handleSize, bufferOffset);
+    mSBTBuffer->upload(shaderHandleStorage.data() + handleOffset, handleSize,
+                       rgenSize + i * missStride);
     handleOffset += handleSize;
-    bufferOffset += missStride;
   }
 
   for (uint32_t i = 0; i < hitCount; ++i) {
-    mSBTBuffer->upload(shaderHandleStorage.data() + handleOffset, handleSize, bufferOffset);
+    mSBTBuffer->upload(shaderHandleStorage.data() + handleOffset, handleSize,
+                       rgenSize + missSize + i * hitStride);
     handleOffset += handleSize;
-    bufferOffset += hitStride;
   }
 }
 

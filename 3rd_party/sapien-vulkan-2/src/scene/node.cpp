@@ -33,32 +33,50 @@ void Node::markTransformDirty() {
 }
 
 void Node::setPosition(glm::vec3 const &pos) {
+  if (mTransform.position == pos) {
+    return;
+  }
   mTransform.position = pos;
-  updateGlobalModelMatrixRecursive();
+  markTransformDirty();
 }
 void Node::setRotation(glm::quat const &rot) {
+  if (mTransform.rotation == rot) {
+    return;
+  }
   mTransform.rotation = rot;
-  updateGlobalModelMatrixRecursive();
+  markTransformDirty();
 }
 void Node::setScale(glm::vec3 const &scale) {
+  if (mTransform.scale == scale) {
+    return;
+  }
   mTransform.scale = scale;
-  updateGlobalModelMatrixRecursive();
+  markTransformDirty();
 }
 
 void Node::updateGlobalModelMatrixRecursive() {
   glm::mat4 localMatrix = glm::translate(glm::mat4(1), mTransform.position) *
                           glm::toMat4(mTransform.rotation) *
                           glm::scale(glm::mat4(1), mTransform.scale);
-  mTransform.prevWorldModelMatrix = mTransform.worldModelMatrix;
-  if (!mParent) {
-    mTransform.worldModelMatrix = localMatrix;
+  glm::mat4 worldMatrix = mParent ? (mParent->mTransform.worldModelMatrix * localMatrix)
+                                  : localMatrix;
+  if (!mHasWorldModelMatrix || mInitializePrevOnNextUpdate) {
+    mTransform.prevWorldModelMatrix = worldMatrix;
+    mHasWorldModelMatrix = true;
+    mInitializePrevOnNextUpdate = false;
   } else {
-    mTransform.worldModelMatrix = mParent->mTransform.worldModelMatrix * localMatrix;
+    mTransform.prevWorldModelMatrix = mTransform.worldModelMatrix;
   }
+  mTransform.worldModelMatrix = worldMatrix;
   mSubtreeDirty = false;
   for (auto c : mChildren) {
     c->updateGlobalModelMatrixRecursive();
   }
+}
+
+void Node::initializeWorldModelMatrixOnNextUpdate() {
+  mInitializePrevOnNextUpdate = true;
+  markTransformDirty();
 }
 
 std::vector<Object *> Node::getObjectsRecursive() const {

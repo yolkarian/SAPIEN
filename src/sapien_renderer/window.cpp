@@ -215,7 +215,7 @@ RenderConfig SapienRendererWindow::getRenderConfig() const {
   for (auto const &[name, value] : mRenderConfig.getProperties()) {
     auto const it = std::find_if(parameters.begin(), parameters.end(),
                                  [&](RenderConfigParameter const &p) { return p.name == name; });
-    if (it == parameters.end()) {
+    if (it == parameters.end() || it->kind != "uniform") {
       continue;
     }
     if (it->type == "float") {
@@ -327,6 +327,7 @@ void SapienRendererWindow::rebuildRenderScene() {
                                                 mEngine->getRenderSystems(mContext));
   mRenderScene = RenderSceneResolver::build(mRenderSystems);
   mRenderSceneVersions.clear();
+  mDrawnRenderVersions.clear();
   for (auto const &system : mRenderSystems) {
     mRenderSceneVersions.push_back(system->getScene()->getVersion());
   }
@@ -556,8 +557,10 @@ CameraMode SapienRendererWindow::getCameraMode() {
 void SapienRendererWindow::setCameraPose(Pose const &pose) {
   auto glpose = pose * POSE_GL_TO_ROS;
   auto cam = getCamera();
-  cam->setPosition({glpose.p.x, glpose.p.y, glpose.p.z});
-  cam->setRotation({glpose.q.w, glpose.q.x, glpose.q.y, glpose.q.z});
+  cam->setTransform({.position = {glpose.p.x, glpose.p.y, glpose.p.z},
+                     .rotation = {glpose.q.w, glpose.q.x, glpose.q.y, glpose.q.z},
+                     .scale = cam->getScale()});
+  cam->updateGlobalModelMatrixRecursive();
 }
 
 Pose SapienRendererWindow::getCameraPose() {
@@ -596,24 +599,37 @@ float SapienRendererWindow::getCameraPropertyFloat(std::string const &name) cons
 }
 
 void SapienRendererWindow::setCameraProperty(std::string const &name, float property) {
-  mSVulkanRenderer->setCustomProperty(name, property);
-  if (mSVulkanRenderer->getCustomPropertyType(name) ==
-      svulkan2::renderer::CustomPropertyType::eFloat) {
-    mRenderConfig.setParameter(name, property);
-  }
+  setCameraParameter(name, property);
 }
 void SapienRendererWindow::setCameraProperty(std::string const &name, int property) {
-  mSVulkanRenderer->setCustomProperty(name, property);
-  if (mSVulkanRenderer->getCustomPropertyType(name) ==
-      svulkan2::renderer::CustomPropertyType::eInt) {
-    // a bool uniform travels as an int specialization constant; keep the parameter a bool
-    auto const parameters = mRenderConfig.describeParameters();
-    auto const it = std::find_if(parameters.begin(), parameters.end(),
-                                 [&](RenderConfigParameter const &p) { return p.name == name; });
-    mRenderConfig.setParameter(name, it != parameters.end() && it->type == "bool"
-                                         ? PackValue(property != 0)
-                                         : PackValue(property));
+  // a bool uniform travels as an int; pack.json declares it a bool, which takes no int
+  auto const parameters = mRenderConfig.describeParameters();
+  auto const it = std::find_if(parameters.begin(), parameters.end(),
+                               [&](RenderConfigParameter const &p) { return p.name == name; });
+  setCameraParameter(name, it != parameters.end() && it->type == "bool" ? PackValue(property != 0)
+                                                                        : PackValue(property));
+}
+
+void SapienRendererWindow::setCameraParameter(std::string const &name, PackValue property) {
+  // pack.json owns the parameter set, the types and the ranges, as for camera properties:
+  // validate first, so an unknown name or a rejected value reaches neither the renderer nor the
+  // config. An int for a float parameter comes back as a float.
+  PackValue value = mRenderConfig.checkParameter(name, std::move(property));
+  if (mRenderConfig.isVariantParameter(name)) {
+    throw std::runtime_error("window property \"" + name +
+                             "\" is a variant parameter of shader pack \"" +
+                             mRenderConfig.getShaderPack() +
+                             "\": it selects shader source, so set it on a RenderConfig and "
+                             "pass that to set_render_config");
   }
+  if (std::holds_alternative<float>(value)) {
+    mSVulkanRenderer->setCustomProperty(name, std::get<float>(value));
+  } else if (std::holds_alternative<bool>(value)) {
+    mSVulkanRenderer->setCustomProperty(name, std::get<bool>(value) ? 1 : 0);
+  } else {
+    mSVulkanRenderer->setCustomProperty(name, std::get<int>(value));
+  }
+  mRenderConfig.setParameter(name, std::move(value));
 }
 
 void SapienRendererWindow::setCameraTexture(std::string const &name,
@@ -683,6 +699,30 @@ void SapienRendererWindow::render(std::string const &targetName,
   if (!mRenderScene) {
     return;
   }
+  // The viewer's paused loop renders without updateRender(), while the Python setters of the helper
+  // nodes (axes, gizmos, the transform window's preview) only mark their transforms dirty: bring
+  // the world matrices up to date here, or those helpers render at their old pose until the
+  // simulation runs again. A SceneGroup's own root holds none of its member scenes' nodes, so each
+  // member scene updates its own tree.
+  //
+  // A change takes two passes: one computes the new pose, one more after a frame showed it lets
+  // the previous matrices catch up, so later frames report no motion. A stepping loop runs that
+  // second pass in its next updateRender(). Only a paused loop, where nothing advanced the scene
+  // since this window drew it, needs it here; running it in a stepping loop would erase the motion
+  // of the frame the step's cameras have yet to draw.
+  auto updateModelMatrices = [&](svulkan2::scene::Scene &scene) {
+    auto drawn = mDrawnRenderVersions.find(&scene);
+    bool paused = drawn != mDrawnRenderVersions.end() && drawn->second == scene.getRenderVersion();
+    if (scene.isModelMatrixUpdatePending() || (paused && scene.isModelMatrixSettling())) {
+      scene.updateModelMatrices();
+    }
+  };
+  for (auto const &system : mRenderSystems) {
+    if (auto scene = system->getScene()) {
+      updateModelMatrices(*scene);
+    }
+  }
+  updateModelMatrices(*mRenderScene);
   if (mRequiresRebuild) {
     rebuild();
   }
@@ -723,6 +763,12 @@ void SapienRendererWindow::render(std::string const &targetName,
                               {vk::PipelineStageFlagBits::eColorAttachmentOutput},
                               {mSceneRenderSemaphore.get()}, {});
   }
+  for (auto const &system : mRenderSystems) {
+    if (auto scene = system->getScene()) {
+      mDrawnRenderVersions[scene.get()] = scene->getRenderVersion();
+    }
+  }
+  mDrawnRenderVersions[mRenderScene.get()] = mRenderScene->getRenderVersion();
 
   try {
     mWindow->presentFrameWithImgui(mSceneRenderSemaphore.get(), mSceneRenderFence.get());
@@ -779,7 +825,8 @@ svulkan2::scene::Camera *SapienRendererWindow::getCamera() {
 
   camera->setPerspectiveParameters(0.1, 10, 1, width, height);
   camera->setName("_controller");
-  camera->setPosition({0, 0, 0});
+  camera->setTransform({.position = {0, 0, 0}, .rotation = {1, 0, 0, 0}, .scale = {1, 1, 1}});
+  camera->updateGlobalModelMatrixRecursive();
   return camera;
 }
 
@@ -864,6 +911,7 @@ svulkan2::renderer::RTRenderer::DenoiserType SapienRendererWindow::getDenoiserTy
 void SapienRendererWindow::setDenoiserType(svulkan2::renderer::RTRenderer::DenoiserType type) {
   if (auto r = dynamic_cast<svulkan2::renderer::RTRenderer *>(mSVulkanRenderer.get())) {
     r->enableDenoiser(type, "HdrColor", "Albedo", "Normal");
+    mRenderConfig.setDenoiser(type);
   }
 }
 

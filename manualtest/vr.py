@@ -11,7 +11,7 @@ from sapien.render import RenderVRDisplay
 
 sapien.render.set_log_level("info")
 sapien.render.set_default_render_config(
-    "viewer", RenderConfig("../vulkan_shader/vr_default")
+    "viewer", RenderConfig("vr_default")
 )
 
 sapien.render.enable_vr()

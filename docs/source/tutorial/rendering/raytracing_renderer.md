@@ -8,8 +8,8 @@
 
 SAPIEN's render module supports both rasterization and ray tracing through shader
 packs. There is no renderer object to pass into the scene in current SAPIEN;
-configure global render options through `sapien.render` before creating
-cameras or viewers.
+configure render options per camera or viewer with `sapien.render.RenderConfig`
+(or set process-wide defaults with `sapien.render.set_default_render_config`).
 
 In this tutorial, you will learn how to:
 
@@ -103,12 +103,23 @@ camera.
   map changes. Its radiance is no longer clamped to 100, so bright HDR maps light the scene
   at their real strength.
 - **Emissive meshes.** Their triangles are sampled in proportion to area times emitted
-  luminance, at the mesh's current pose, so moving an emitter needs no rebuild. Meshes with
-  an emission texture are left to BSDF sampling.
+  luminance, at the mesh's current pose, so moving an emitter needs no rebuild. Meshes whose
+  visible emission is not the raw radiance are left to BSDF sampling: an emission texture, a
+  base-colour texture (it may carry alpha), a coat or fuzz (both dim it), base-colour alpha
+  below 1, or a body with `transparency`.
 - **Shadows.** A shadow ray crossing a surface keeps the part the surface lets through: the
   part its base-colour alpha and the object's `transparency` leave uncovered, plus the
-  covered part's `transmission`, tinted by the base colour. A sheer or transmissive occluder
-  casts a lighter, possibly coloured shadow; point clouds block light.
+  covered part's `transmission`, tinted by `transmission_color` or, for an imported glTF
+  material with `KHR_materials_transmission`, by its whole base colour (texture included).
+  The tint is taken once, where light enters a body; a thin-walled sheet takes it on each
+  face. A sheer or
+  transmissive occluder casts a lighter, possibly coloured shadow; point clouds block light.
+  Set `body.cast_shadow = False` on a `RenderBodyComponent` to make shadow rays and shadow
+  maps ignore an object (in both ray tracing and rasterization). It stays visible, also in
+  reflections and through glass, and paths that bounce into it still hit it, so it still
+  darkens ambient light and the BSDF-sampled part of environment light. With
+  `RenderSystemGroup`, set it before `gpu_init()`: the group records shadow draws and
+  instance masks then, so a later change raises.
 - **Russian roulette** (`russianRoulette`) is on by default: after
   `russianRouletteMinBounces` bounces, paths of low weight end at random and the survivors
   are weighted up, which keeps the image unbiased.
@@ -122,20 +133,87 @@ config["clampIndirect"] = 10.0   # firefly clamp, 0 disables
 config["lightSampling"] = "mis"  # "mis" | "nee" | "bsdf"
 ```
 
+## Pictures and AOVs
+
+In addition to `Color`, `HdrColor`, `Albedo`, `Normal`, `Position` and `Segmentation`, the `rt`
+pack outputs:
+
+| Picture | Format | Meaning |
+|---|---|---|
+| `Depth` | `r32f` `(H, W)` | Linear depth along the camera view axis in metres (`0` on sky); matches `rt_batch`. |
+| `MotionVector` | `rg32f` `(H, W, 2)` | Screen-space pixel displacement `(dx, dy)` (`curr - prev`, `+x` right, `+y` down) for moving objects, moving cameras and rotating sky. `0` on the first frame of a camera, even if it moved between `gpu_init()` and the first `update_render()`, and on the first frame of an object or camera added mid-run, and after an idle `update_render()`. Grouped GPU-posed bodies and cameras report motion since the previous frame. |
+| `Emission` | `rgba32f` `(H, W, 4)` | Primary-hit self-emission and sky background, accumulated over frames. |
+| `DiffuseDirect`, `SpecularDirect` | `rgba32f` `(H, W, 4)` | Direct lighting split into the base diffuse lobe and the specular/coat/fuzz/transmission lobes (`C D L` / `C S L`), accumulated over frames. |
+| `DiffuseIndirect`, `SpecularIndirect` | `rgba32f` `(H, W, 4)` | Multi-bounce indirect lighting split by the primary surface lobe (`C D [DS]+ L` / `C S [DS]+ L`), accumulated over frames. |
+
+Before denoising, `Emission + DiffuseDirect + SpecularDirect + DiffuseIndirect + SpecularIndirect`
+sums to `HdrColor` at every pixel.
+
+## Post-processing and presets
+
+The `rt` pack runs the built-in post-processing chain `["bloom", "color_grade", "tonemap", "lens"]`
+on `HdrColor` to produce `Color`. All new effects default to identity (off), and every post-pass
+parameter (including `exposure` and `toneMapper`) can be adjusted at runtime via
+`camera.set_property(...)` without resetting path-tracing accumulation:
+
+- **Bloom**: `bloomIntensity` (default `0`), `bloomThreshold`, `bloomRadius`, `bloomKnee`.
+- **Color grading**: `exposureEV` (stops), `whiteBalanceTemp` (Kelvin, default `6500`),
+  `whiteBalanceTint`, `contrast`, `saturation`, and ASC CDL (`cdlSlope`, `cdlOffset`, `cdlPower`).
+- **Tone mapping**: `exposure` and `toneMapper` (`0` gamma 2.2, `1` sRGB, `2` ACES, `3` Khronos
+  PBR Neutral, `4` AgX, `5` Filmic).
+- **Lens & sensor**: `lensDistortionK1`, `lensDistortionK2`, `chromaticAberration`,
+  `vignetteStrength`, `vignetteSmoothness`, `filmGrain`, `sensorReadNoise`, `sensorShotNoise`,
+  `noiseSeed`.
+
+Built-in `rt` presets: `RenderConfig("rt", preset="preview")` (`spp=4, maxDepth=4`) and
+`RenderConfig("rt", preset="production")` (`spp=64, maxDepth=12, clampIndirect=10.0`). A standalone
+`fxaa` pass (`vulkan_shader/post/fxaa.comp`) is also available for custom `"post"` chains.
+
 ## Materials for ray tracing
 
-Render materials live in `sapien.render`. The parameters `base_color`,
-`roughness`, `metallic`, `transmission`, `ior`, and
-`transmission_roughness` affect ray-traced reflection/refraction.
+Render materials live in `sapien.render` and carry the first batch of the
+OpenPBR Surface 1.1 parameters. The parameters `base_color`, `roughness`
+(OpenPBR `specular_roughness`), `metallic` (`base_metalness`), `specular_weight`,
+`specular_color`, `ior` (`specular_ior`), `transmission`, `transmission_color`,
+`transmission_depth`, `coat_weight`, `coat_color`, `coat_roughness`, `coat_ior`,
+`fuzz_weight`, `fuzz_color`, `fuzz_roughness`, `base_weight`, `thin_walled`,
+`two_sided`, and the emission strength affect ray-traced reflection, refraction
+and shading.
+
+`base_color`'s alpha channel is geometry coverage, not transparency, and
+`alpha_mode` decides what it means: `"blend"` is the default for materials created
+in Python/C++, `"opaque"` ignores alpha (and is what an imported glTF OPAQUE
+material gets), and `"mask"` cuts the surface out below `alpha_cutoff`. The ray
+tracers draw `"blend"` coverage per ray, deterministically from the pixel, sample
+and triangle, so a frame repeats exactly. A texture's alpha follows the same
+mode. Glass is made with `transmission`, and `transmission_color` with
+`transmission_depth` tints light over distance. An imported glTF material with
+`KHR_materials_transmission` is tinted by its whole base colour, texture included,
+following the extension; `transmission_color` and its depth still describe a
+volume's attenuation. `two_sided` (glTF `doubleSided`)
+makes the ray tracers show a mesh's back faces and lets them cast shadows from
+both faces; the back face of an opaque one-sided mesh is invisible to path and
+shadow rays alike, whatever the face's coverage, so a sheet that should cast
+shadows from either side must be two-sided. Transmission is tinted once, where
+light enters a body; a closed body adds no tint where the light leaves even when
+it is two-sided, and a thin-walled sheet tints on each face. `specular_weight` scales the
+normal-incidence reflectance of `ior`; the removed `specular` parameter s is
+`2*s` here at `ior=1.5` for dielectrics, while metals keep `specular_weight=1`
+(their reflectance is `base_color` scaled by `specular_weight`, at most 1). A
+dielectric's diffuse base receives the light its specular lobe does not reflect, by
+the lobe's directional albedo (tabulated over view angle, roughness and IOR), so a
+rough surface keeps its brightness toward grazing and a ground plane does not
+darken toward the horizon.
 
 ```python
 glass = sapien.render.RenderMaterial(
-   base_color=[0.8, 0.9, 1.0, 0.4],
+   base_color=[0.8, 0.9, 1.0, 1.0],
    roughness=0.02,
    metallic=0.0,
-   transmission=0.9,
-   ior=1.45,
+   transmission=1.0,
+   ior=1.5,
 )
+glass.transmission_color = [0.8, 0.9, 1.0]
 
 metal = sapien.render.RenderMaterial(
    base_color=[0.9, 0.75, 0.5, 1.0],
@@ -186,8 +264,9 @@ Current SAPIEN ray-traced output for dielectric, metallic, and transmissive
 materials.
 :::
 
-Attached lights propagate changes to shadow enable, shadow-map size (raster), and
-texture before grouped rendering is initialized. These resource-changing setters
+Attached lights propagate changes to shadow enable, shadow-map size and directional
+shadow cascades (raster), and texture before grouped rendering is initialized. These
+resource-changing setters
 wait for prior GPU work and invalidate renderer resources for the next capture.
 A textured light must have a texture when added to a scene; while attached,
 `texture=None` is rejected without changing the current texture. Detached lights
@@ -229,8 +308,9 @@ writing that row (or `camera_group.set_cuda_pose(camera, pose)`) before
 `group.update_render()`. Cameras mounted on PhysX GPU bodies are
 auto-attached and reuse their PhysX parent pose row; they cannot be configured.
 Dynamic bodies in implicitly discovered shared scenes are also bound to their
-PhysX GPU rows and require `set_cuda_poses()`. CPU-owned static bodies and
-point clouds are sealed snapshots; mutate them only after destroying the group.
+PhysX GPU rows and require `set_cuda_poses()`. CPU-owned static bodies, point clouds, and per-body draw state (`visibility`,
+`shading_mode`, `cast_shadow`) are sealed at `gpu_init()`; mutate them only
+before `gpu_init()` or after destroying the group.
 Camera projection/intrinsics (fov, near/far, principal point, skew,
 perspective/ortho) stay CPU real-time in every mode. Light color, spot
 inner/outer FOV, parallelogram shape, shadow near/far, directional shadow
@@ -303,9 +383,10 @@ all raise. Read pictures from the camera group instead.
 - Different camera groups of one `RenderSystemGroup` may use different kinds,
   for example one raster group and one `rt_batch` group.
 - Uniform parameters come from the config and apply to the whole group:
-  `config["exposure"]` (default 1.0), `config["toneMapper"]` (default 0, 0 gamma
-  2.2, 1 sRGB, 2 ACES) and `config["spp"]` (default 1, 1..32 primary-ray
-  samples). Variant parameters — `shading`, `shadows`, `maxShadowLights` —
+  `config["exposure"]` (default 1.0), `config["toneMapper"]` (default 0: `0` gamma
+  2.2, `1` sRGB, `2` ACES, `3` Khronos PBR Neutral, `4` AgX, `5` Filmic) and
+  `config["spp"]` (default 1, 1..32 primary-ray samples). Variant parameters —
+  `shading`, `shadows`, `maxShadowLights` —
   select shader source and are fixed when the group renderer is built.
   `camera.set_property` raises for a batch camera, and a uniform the shader does
   not declare raises at `gpu_init()` naming the parameter and the pack.
@@ -357,11 +438,22 @@ shader source.
 |---|---|---|
 | `"visibility"` | `SHADING_VISIBILITY` | one primary ray; albedo, depth, normal, position, segmentation |
 | `"lambert"` (default) | `SHADING_LAMBERT` | emission + albedo·(ambient + Σ light N·L) |
-| `"pbr"` | `SHADING_PBR` | diffuse + GGX specular direct light, ambient term |
+| `"pbr"` | `SHADING_PBR` | the OpenPBR lobes of the material: diffuse, base specular, coat and fuzz, with the ambient environment term |
 
 The `shadows` bool variant defines `SHADOWS`: one hard shadow ray per light for the
 first `maxShadowLights` (default 4) lights facing the surface point, in the order
-point, directional, spot, parallelogram; later lights are unshadowed. The `spp`
+point, directional, spot, parallelogram; later lights are unshadowed. Shadow rays
+follow the same coverage semantics as primary rays (base-colour alpha multiplied
+by the body's `visibility` / `1 - object.transparency`): OPAQUE blocks unless the
+body's `visibility` is below 1, a MASK cut-out passes, and a BLEND (or partially
+visible) surface passes the uncovered fraction. Each shape decides for itself —
+stacked shapes of one body draw independent decisions — and the camera and shadow
+rays draw independent decisions from the same fixed hash of pixel, sample,
+triangle and shape, so a frame repeats exactly. A covered front face blocks, and so
+do both faces of a two-sided or thin-walled material; the back face of an opaque
+one-sided material is ignored, exactly as the camera ray ignores it. Transmission is
+not modelled. Points are spheres: a point does not shadow itself and casts a round
+shadow. The `spp`
 uniform (default 1, 1..32) supersamples the primary ray with a fixed Halton pattern:
 deterministic, no random numbers, no accumulation or denoiser. Parallelogram lights
 are sampled at their centre with a hard shadow.

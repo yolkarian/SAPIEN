@@ -272,11 +272,6 @@ void ComputeModuleInstance::record(vk::CommandBuffer cb, int x, int y, int z) {
   cb.bindDescriptorSets(vk::PipelineBindPoint::eCompute, mModule->getPipelineLayout(), 0,
                         mSets.at(0).get(), {});
   if (mModule->getPushConstantLayout()) {
-    // cb.pipelineBarrier(
-    //     vk::PipelineStageFlagBits::eAllCommands, vk::PipelineStageFlagBits::eComputeShader,
-    //     vk::DependencyFlagBits::eByRegion, {},
-    //     vk::BufferMemoryBarrier(vk::AccessFlagBits::eMemoryWrite, vk::AccessFlagBits::eMemoryRead),
-    //     {});
     cb.pushConstants(mModule->getPipelineLayout(), vk::ShaderStageFlagBits::eCompute, 0,
                      mPushConstantBuffer.size(), mPushConstantBuffer.data());
   }

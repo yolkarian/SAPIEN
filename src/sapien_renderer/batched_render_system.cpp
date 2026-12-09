@@ -19,6 +19,7 @@
 #include <svulkan2/renderer/rt_renderer.h>
 #include <svulkan2/renderer/batch_rt_renderer.h>
 #include <svulkan2/scene/scene_group.h>
+#include <unordered_map>
 #include <unordered_set>
 
 #ifdef SAPIEN_CUDA
@@ -170,6 +171,7 @@ public:
   std::vector<std::string> getPictureNames() const { return mRenderer->getPictureNames(); }
   svulkan2::renderer::BatchRTRenderer &getRenderer() { return *mRenderer; }
   void uploadSceneLightState() { mRenderer->uploadSceneLightState(); }
+  void uploadMaterials() { mRenderer->uploadMaterials(); }
   bool hasPicture(std::string const &name) const {
     auto const &names = mRenderer->getPictureNames();
     return std::find(names.begin(), names.end(), name) != names.end();
@@ -325,6 +327,22 @@ void BatchedCamera::internalGpuInit() {
       cam->gpuInit();
     }
   } else {
+    mAllRaster = !mCameras.empty() &&
+                 std::all_of(mCameras.begin(), mCameras.end(), [](auto const &cam) {
+                   return dynamic_cast<svulkan2::renderer::Renderer *>(
+                              &cam->getInternalRenderer()) != nullptr;
+                 });
+    if (mAllRaster) {
+      for (auto &cam : mCameras) {
+        auto &raster = static_cast<svulkan2::renderer::Renderer &>(cam->getInternalRenderer());
+        raster.setGroupedSingleSubmit(true);
+        if (!mRenderTargets.empty()) {
+          raster.setRequestedTargets(mRenderTargets);
+        }
+      }
+    }
+    mGroupCommandBufferRecorded = false;
+
 #ifdef SAPIEN_CUDA
     // Enter grouped ownership before resource preparation. prepareResources() must
     // never perform an implicit CPU transform upload; gpuInit() takes the one explicit
@@ -364,8 +382,8 @@ void BatchedCamera::internalGpuInit() {
       int itemsize = getFormatChannelSize(format);
       array.shape = {static_cast<int>(mCameras.size()), static_cast<int>(extent.height),
                      static_cast<int>(extent.width)};
-      array.strides = {static_cast<int>(itemsize * channels * width * height),
-                       static_cast<int>(itemsize * channels * width),
+      array.strides = {static_cast<int>(itemsize * channels * extent.width * extent.height),
+                       static_cast<int>(itemsize * channels * extent.width),
                        static_cast<int>(itemsize * channels)};
       if (channels != 1) {
         array.shape.push_back(channels);
@@ -399,6 +417,9 @@ void BatchedCamera::internalGpuInit() {
     data.buffer = internalGetCameraCudaBuffer(*cam);
     data.localPose = POSE_GL_TO_ROS;
     data.poseIndex = static_cast<int>(mCudaRowCameras.size());
+    auto [prevView, prevViewInverse] = internalGetCameraPrevViewOffsets(*cam);
+    data.prevViewOffset = prevView;
+    data.prevViewInverseOffset = prevViewInverse;
     rowCameraData.push_back(data);
     mCudaRowCameras.push_back(cam);
   }
@@ -428,6 +449,26 @@ void BatchedCamera::internalGpuInit() {
   for (auto &cam : mCameras) {
     mUploadedStateVersions.push_back(cam->getCameraStateVersion());
   }
+  // No frame has rendered the gpu_init() snapshot, so it must never be a frame's predecessor. The
+  // first matrix update after this takes the pose it computes as this node's previous pose too, so
+  // the settle upload at the next update_render() (internalUploadDirtyCameraState) writes
+  // prev = view even for a camera that moved since gpu_init(). Cameras without prev slots (raster
+  // buffers, batched rows) have no history, and GPU-posed cameras have no CPU-uploaded view: the
+  // pose kernel seeds those on its first run after gpu_init() and rolls prev from then on.
+  for (auto &cam : mCameras) {
+    bool gpuDriven =
+        cam->getGpuBatchedPoseIndex() >= 0 || cam->getPoseMode() == CameraPoseMode::eCuda;
+    if (!gpuDriven && internalGetCameraPrevViewOffsets(*cam).first >= 0) {
+      cam->getInternalCamera().initializeWorldModelMatrixOnNextUpdate();
+    }
+  }
+  // Cameras whose matrices come from the CPU upload once more at the next update_render(), so
+  // their first rendered frame is at rest.
+  mPendingMotionSettle.clear();
+  for (auto &cam : mCameras) {
+    mPendingMotionSettle.push_back(cam->getPoseMode() != CameraPoseMode::eCuda &&
+                                   internalGetCameraPrevViewOffsets(*cam).first >= 0);
+  }
   mGpuInitialized = true;
 }
 
@@ -452,6 +493,74 @@ void BatchedCamera::recordCopyCommands() {
   mCommandBuffer->end();
 }
 
+void BatchedCamera::recordGroupedRasterCommands() {
+  mRecordedCopyImages.clear();
+  mGroupedShadowScenes.clear();
+  mCommandBuffer->reset();
+  mCommandBuffer->begin(vk::CommandBufferBeginInfo());
+  auto cb = mCommandBuffer.get();
+
+  // 1. Shadow passes: record once per unique scene-owned shadow-map set across the group.
+  // If any camera sharing a shadow-map set wants point-cloud shadows, record from such a camera
+  // so point shadows are not dropped when a non-point camera appears first in the group.
+  std::unordered_map<svulkan2::scene::RasterShadowMaps *, SapienRenderCameraComponent *> shadowOwners;
+  std::vector<svulkan2::scene::RasterShadowMaps *> shadowOrder;
+  for (auto &cam : mCameras) {
+    auto &raster = static_cast<svulkan2::renderer::Renderer &>(cam->getInternalRenderer());
+    if (!raster.hasActiveShadows()) {
+      continue;
+    }
+    auto *key = raster.getShadowMaps().get();
+    auto [it, inserted] = shadowOwners.try_emplace(key, cam.get());
+    if (inserted) {
+      shadowOrder.push_back(key);
+    } else if (raster.wantsPointShadowPass()) {
+      auto &prevRaster = static_cast<svulkan2::renderer::Renderer &>(it->second->getInternalRenderer());
+      if (!prevRaster.wantsPointShadowPass()) {
+        it->second = cam.get();
+      }
+    }
+  }
+  // One barrier before and one after all scenes' shadow passes: the passes carry no dependencies
+  // of their own, so the GPU overlaps the passes of different scenes and cascades.
+  std::vector<svulkan2::scene::RasterShadowMaps const *> shadowMapsBatch(shadowOrder.begin(),
+                                                                         shadowOrder.end());
+  svulkan2::renderer::Renderer::RecordShadowMapBarrier(cb, shadowMapsBatch, true);
+  for (auto *key : shadowOrder) {
+    auto *cam = shadowOwners.at(key);
+    auto &raster = static_cast<svulkan2::renderer::Renderer &>(cam->getInternalRenderer());
+    auto shadowMaps = raster.getShadowMaps();
+    raster.recordShadowsInto(cb);
+    mGroupedShadowScenes.push_back(
+        {cam->getInternalRenderScene(), std::move(shadowMaps), raster.wantsPointShadowPass()});
+  }
+  svulkan2::renderer::Renderer::RecordShadowMapBarrier(cb, shadowMapsBatch, false);
+
+  // 2. Per-camera raster passes (and optional post-processing chain).
+  for (auto &cam : mCameras) {
+    auto &raster = static_cast<svulkan2::renderer::Renderer &>(cam->getInternalRenderer());
+    raster.recordRenderPassesInto(cb);
+  }
+
+  // 3. Copy only the requested targets into the group's exported CUDA buffers.
+  for (uint32_t i = 0; i < mCameras.size(); ++i) {
+    auto &cam = mCameras[i];
+    for (auto &name : mRenderTargets) {
+      auto &image = cam->getInternalImage(name);
+      auto extent = image.getExtent();
+      vk::DeviceSize imageSize = extent.width * extent.height * extent.depth *
+                                 svulkan2::getFormatSize(image.getFormat());
+      image.recordCopyToBuffer(cb, cam->getInternalRenderer().getRenderTargetImageLayout(name),
+                               mCudaImageBuffers.at(name)->getVulkanBuffer(), i * imageSize,
+                               imageSize, {0, 0, 0}, extent, 0);
+      mRecordedCopyImages.push_back(image.getVulkanImage());
+    }
+  }
+
+  mCommandBuffer->end();
+  mGroupCommandBufferRecorded = true;
+}
+
 void BatchedCamera::internalWaitForRendersIdle() {
   if (!mSemaphore) {
     return;
@@ -465,7 +574,8 @@ void BatchedCamera::internalWaitForRendersIdle() {
 
 bool BatchedCamera::internalHasDirtyCameraState() const {
   for (size_t i = 0; i < mCameras.size(); ++i) {
-    if (mCameras[i]->getCameraStateVersion() != mUploadedStateVersions.at(i)) {
+    if (mPendingMotionSettle.at(i) ||
+        mCameras[i]->getCameraStateVersion() != mUploadedStateVersions.at(i)) {
       return true;
     }
   }
@@ -476,18 +586,35 @@ void BatchedCamera::internalUploadDirtyCameraState() {
   for (size_t i = 0; i < mCameras.size(); ++i) {
     auto &cam = mCameras[i];
     uint64_t version = cam->getCameraStateVersion();
-    if (version == mUploadedStateVersions.at(i)) {
+    bool dirty = version != mUploadedStateVersions.at(i);
+    // A cpu-mode camera's upload sets prev = the pose of the frame before it, so a camera that
+    // then stops moving would keep reporting its last motion. Upload once more after the frame
+    // that consumed the move: the node's prev has caught up and this upload settles it.
+    bool settle = mPendingMotionSettle.at(i);
+    if (!dirty && !settle) {
       continue;
     }
-    // The full camera buffer uploads, including the CPU view matrices. For
-    // cuda/attached cameras the CUDA patch later in the same update_render()
-    // rewrites view/inverse-view, so a projection change never overrides a GPU pose.
+    // For GPU-posed RT cameras ('cuda' or 'entity'), upload only projection matrices and size so
+    // the GPU-owned viewMatrix / prevViewMatrix used by MotionVector are not overwritten with the
+    // stale CPU pose from gpu_init(). Static cameras need the full one-time settling upload:
+    // their pose is sealed, and projection-only would leave prevViewMatrix stale forever.
     if (mBatchRenderer) {
       mBatchRenderer->uploadCpuCameraState(*cam);
+    } else if (cam->getPoseMode() == CameraPoseMode::eCuda || cam->getGpuBatchedPoseIndex() >= 0) {
+      if (auto *rt = dynamic_cast<svulkan2::renderer::RTRenderer *>(&cam->getInternalRenderer())) {
+        rt->uploadCpuCameraProjection(cam->getInternalCamera());
+      } else {
+        cam->getInternalRenderer().uploadCpuCameraState(cam->getInternalCamera());
+      }
     } else {
       cam->getInternalRenderer().uploadCpuCameraState(cam->getInternalCamera());
     }
     mUploadedStateVersions.at(i) = version;
+    // Only cpu-mode cameras rely on CPU uploads to settle prevViewMatrix; 'cuda' and 'entity'
+    // cameras roll prevViewMatrix on the GPU inside update_camera_transforms_kernel().
+    mPendingMotionSettle.at(i) =
+        dirty && cam->getPoseMode() == CameraPoseMode::eCpu &&
+        internalGetCameraPrevViewOffsets(*cam).first >= 0;
   }
 }
 
@@ -500,6 +627,19 @@ void *BatchedCamera::internalGetCameraCudaBuffer(SapienRenderCameraComponent &ca
 #endif
   }
   return camera.getCudaBuffer().ptr;
+}
+
+std::pair<int, int>
+BatchedCamera::internalGetCameraPrevViewOffsets(SapienRenderCameraComponent &camera) {
+  // a batched camera row holds only the four matrices a pose kernel rewrites
+  if (mBatchRenderer) {
+    return {-1, -1};
+  }
+  if (auto *rt = dynamic_cast<svulkan2::renderer::RTRenderer *>(&camera.getInternalRenderer())) {
+    return rt->getCameraPrevViewOffsets();
+  }
+  // raster camera buffers have no prev slots: float 64 is the camera width
+  return {-1, -1};
 }
 
 void BatchedCamera::takePicture() {
@@ -515,6 +655,8 @@ void BatchedCamera::takePicture() {
   internalWaitForRendersIdle();
 
   if (mBatchRenderer) {
+    // before the frame counters advance: a throw here leaves no frame unsignalled
+    mBatchRenderer->uploadMaterials();
     // One frame for the whole group: refit every environment's acceleration structure and
     // dispatch over every camera in one command buffer, submitted once. The pictures are the
     // exported buffers themselves, so nothing is copied and no per-camera record commands exist.
@@ -524,14 +666,68 @@ void BatchedCamera::takePicture() {
     checkCudaErrors(
         cudaSignalExternalSemaphoresAsync(&mCudaConsumerSem, &streamDone, 1, mCudaStream));
 #endif
-    mFrameCounter++;
+    uint64_t nextFrame = mFrameCounter + 1;
     mBatchRenderer->takePicture(mConsumerSemaphore.get(), mConsumerValue, mSemaphore.get(),
-                                mFrameCounter);
+                                nextFrame);
+    mFrameCounter = nextFrame;
 #ifdef SAPIEN_CUDA
     cudaExternalSemaphoreWaitParams copied{};
     copied.params.fence.value = mFrameCounter;
     checkCudaErrors(cudaWaitExternalSemaphoresAsync(&mCudaSem, &copied, 1, mCudaStream));
 #endif
+    return;
+  }
+
+  if (mAllRaster) {
+    // Record every scene's shadow pass once, every camera's trimmed raster passes, and the
+    // copies into the exported CUDA buffers in one command buffer, submitted once per frame.
+    bool needsReRecord = !mGroupCommandBufferRecorded;
+    for (auto &cam : mCameras) {
+      auto &raster = static_cast<svulkan2::renderer::Renderer &>(cam->getInternalRenderer());
+      needsReRecord |= raster.prepareGroupedFrame(cam->getInternalCamera());
+    }
+    std::vector<vk::Image> currentImages;
+    currentImages.reserve(mCameras.size() * mRenderTargets.size());
+    for (auto &cam : mCameras) {
+      for (auto &name : mRenderTargets) {
+        currentImages.push_back(cam->getInternalImage(name).getVulkanImage());
+      }
+    }
+    if (needsReRecord || currentImages != mRecordedCopyImages) {
+      recordGroupedRasterCommands();
+    }
+    // The command buffer stays recorded, but its per-draw instance/custom-data buffers are CPU
+    // memory. The previous frame has drained above, so refresh legal metadata edits without
+    // touching CUDA-owned transforms or camera buffers.
+    for (auto &cam : mCameras) {
+      static_cast<svulkan2::renderer::Renderer &>(cam->getInternalRenderer())
+          .uploadGroupedInstanceData();
+    }
+    uint64_t nextFrame = mFrameCounter + 1;
+#ifdef SAPIEN_CUDA
+    // Waiting on mConsumerSemaphore at eTransfer lets all graphics/compute render passes run
+    // immediately while holding the final copies until prior CUDA consumers finish reading.
+    cudaExternalSemaphoreSignalParams streamDone{};
+    streamDone.params.fence.value = ++mConsumerValue;
+    checkCudaErrors(
+        cudaSignalExternalSemaphoresAsync(&mCudaConsumerSem, &streamDone, 1, mCudaStream));
+    vk::PipelineStageFlags copyStage = vk::PipelineStageFlagBits::eTransfer;
+    context->getQueue().submit(mCommandBuffer.get(), mConsumerSemaphore.get(), copyStage,
+                               mConsumerValue, mSemaphore.get(), nextFrame, {});
+    mFrameCounter = nextFrame;
+    cudaExternalSemaphoreWaitParams copied{};
+    copied.params.fence.value = mFrameCounter;
+    checkCudaErrors(cudaWaitExternalSemaphoresAsync(&mCudaSem, &copied, 1, mCudaStream));
+#else
+    context->getQueue().submit(mCommandBuffer.get(), {}, {}, {}, mSemaphore.get(), nextFrame,
+                               {});
+    mFrameCounter = nextFrame;
+#endif
+    for (auto &entry : mGroupedShadowScenes) {
+      entry.shadowMaps->renderedShadowEpoch = entry.scene->getShadowEpoch();
+      entry.shadowMaps->renderedWithPointShadow = entry.wantsPointShadow;
+      entry.scene->noteRasterShadowsRendered();
+    }
     return;
   }
 
@@ -549,7 +745,7 @@ void BatchedCamera::takePicture() {
   if (currentImages != mRecordedCopyImages) {
     recordCopyCommands();
   }
-  mFrameCounter++;
+  uint64_t nextFrame = mFrameCounter + 1;
 #ifdef SAPIEN_CUDA
   // The copy overwrites the exported image buffers. It waits for everything submitted to the
   // group's CUDA stream so far: consumers of the previous frame on that stream and waits added
@@ -560,13 +756,15 @@ void BatchedCamera::takePicture() {
       cudaSignalExternalSemaphoresAsync(&mCudaConsumerSem, &streamDone, 1, mCudaStream));
   vk::PipelineStageFlags copyStage = vk::PipelineStageFlagBits::eTransfer;
   context->getQueue().submit(mCommandBuffer.get(), mConsumerSemaphore.get(), copyStage,
-                             mConsumerValue, mSemaphore.get(), mFrameCounter, {});
+                             mConsumerValue, mSemaphore.get(), nextFrame, {});
+  mFrameCounter = nextFrame;
   cudaExternalSemaphoreWaitParams copied{};
   copied.params.fence.value = mFrameCounter;
   checkCudaErrors(cudaWaitExternalSemaphoresAsync(&mCudaSem, &copied, 1, mCudaStream));
 #else
-  context->getQueue().submit(mCommandBuffer.get(), {}, {}, {}, mSemaphore.get(), mFrameCounter,
+  context->getQueue().submit(mCommandBuffer.get(), {}, {}, {}, mSemaphore.get(), nextFrame,
                              {});
+  mFrameCounter = nextFrame;
 #endif
 }
 
@@ -727,6 +925,9 @@ void BatchedCamera::closeImpl() {
   mCommandBuffer.reset();
   mCommandPool.reset();
   mRecordedCopyImages.clear();
+  mGroupedShadowScenes.clear();
+  mGroupCommandBufferRecorded = false;
+  mAllRaster = false;
   mUploadedStateVersions.clear();
   mCudaRowCameraDataBuffer = CudaArray{};
   mCudaRowPoseBuffer = CudaArray{};
@@ -1258,6 +1459,9 @@ void BatchedRenderSystem::gpuInit() {
       data.localPose = pose;
 
       data.poseIndex = index;
+      auto [prevView, prevViewInverse] = cb->internalGetCameraPrevViewOffsets(*cam);
+      data.prevViewOffset = prevView;
+      data.prevViewInverseOffset = prevViewInverse;
 
       allCamData.push_back(data);
       mCameraCount++;
@@ -1310,20 +1514,27 @@ void BatchedRenderSystem::gpuInit() {
   }
 
   // Seal grouped state: bodies without a CUDA pose source and point clouds become
-  // one-time snapshots; lights seal their setup-only fields and, in static pose mode,
-  // their pose. Color/FOV/shape/shadow-parameter setters stay CPU real-time. The
-  // Viewer's fixed-scene group is CPU-managed by design and does not seal.
+  // one-time snapshots, every body's draw state (visibility, shading_mode, cast_shadow) is
+  // frozen (it is baked into recorded passes, object tables, and acceleration structures),
+  // and lights seal their setup-only fields and, in static pose mode, their pose.
+  // Color/FOV/shape/shadow-parameter setters stay CPU real-time. The Viewer's fixed-scene
+  // group is CPU-managed by design and does not seal.
   if (!mFixedRenderScene) {
     std::unordered_set<SapienRenderBodyComponent *> gpuSourced;
     for (auto const &body : mGpuSourcedBodies) {
       gpuSourced.insert(body.get());
     }
     std::unordered_set<SapienRenderBodyComponent *> sealedBodies;
+    std::unordered_set<SapienRenderBodyComponent *> sealedDrawStateBodies;
     std::unordered_set<PointCloudComponent *> sealedPointClouds;
     std::unordered_set<SapienRenderLightComponent *> sealedLights;
     for (auto const &selection : mRenderSceneSystems) {
       for (auto const &system : selection) {
         for (auto const &body : system->getRenderBodyComponents()) {
+          if (sealedDrawStateBodies.insert(body.get()).second) {
+            body->internalSealGroupState();
+            mSealedGroupStateBodies.push_back(body);
+          }
           if (!gpuSourced.contains(body.get()) && sealedBodies.insert(body.get()).second) {
             body->internalSealStaticPose();
             mSealedStaticBodies.push_back(body);
@@ -1357,6 +1568,10 @@ void BatchedRenderSystem::gpuInit() {
     mLightStateVersions.push_back(std::move(versions));
   }
 
+  // No frame has rendered yet: whatever the camera buffers hold now (the gpu_init() snapshots)
+  // is not a previous frame, so the first pose kernel run seeds both view slots instead of
+  // rolling them.
+  mSeedCameraPrevView = true;
   mGpuInitialized = true;
 }
 
@@ -1472,6 +1687,7 @@ void BatchedRenderSystem::update() {
   checkCudaErrors(cudaWaitExternalSemaphoresAsync(&mCudaSem, &waitParams, 1, mCudaStream));
 
   SAPIEN_PROFILE_BLOCK_BEGIN("render object and camera transform update");
+  int const seedCameraPrevView = mSeedCameraPrevView ? 1 : 0;
   if (mShapeCount > 0) {
     update_object_transforms(
         (float **)mCudaSceneTransformRefBuffer.ptr, (float **)mCudaRTInstanceRefBuffer.ptr,
@@ -1482,7 +1698,7 @@ void BatchedRenderSystem::update() {
   if (mCameraCount > 0) {
     update_camera_transforms((CameraData *)mCudaCameraDataBuffer.ptr,
                              (float *)mCudaPoseHandle.ptr, mCudaPoseHandle.shape.at(1),
-                             mCameraCount, mCudaStream);
+                             mCameraCount, seedCameraPrevView, mCudaStream);
   }
 
   // cuda-mode cameras read their group-owned world-pose rows
@@ -1490,16 +1706,21 @@ void BatchedRenderSystem::update() {
     if (int rowCameraCount = batch->getCudaRowCameraCount()) {
       update_camera_transforms((CameraData *)batch->getCudaRowCameraDataPtr(),
                                (float *)batch->getCudaRowPosePtr(), 7, rowCameraCount,
-                               mCudaStream);
+                               seedCameraPrevView, mCudaStream);
     }
   }
+  // after the first update no buffer holds an unrendered snapshot any more: later kernels roll
+  // the view written by the previous frame
+  mSeedCameraPrevView = false;
   SAPIEN_PROFILE_BLOCK_END;
 #endif
 
-  SAPIEN_PROFILE_BLOCK_BEGIN("RT render version update");
+  SAPIEN_PROFILE_BLOCK_BEGIN("RT and shadow render version update");
   for (uint32_t i = 0; i < mRenderScenes.size(); ++i) {
     if (mRTSceneEnabled[i]) {
       mRenderScenes[i]->updateRenderVersion();
+    } else if (mShapeCount > 0) {
+      mRenderScenes[i]->markShadowsDirty();
     }
   }
   SAPIEN_PROFILE_BLOCK_END;
@@ -1507,6 +1728,13 @@ void BatchedRenderSystem::update() {
   // sync with renderer
   SAPIEN_PROFILE_BLOCK_BEGIN("CUDA Vulkan synchronization");
   notifyUpdate();
+  // Snapshot PrevTlasInstances in lockstep with update_camera_transforms_kernel() so repeated
+  // update_render() calls keep object and camera MotionVector histories on the same step.
+  for (uint32_t i = 0; i < mRenderScenes.size(); ++i) {
+    if (mRTSceneEnabled[i]) {
+      mRenderScenes[i]->submitPrevTLASSnapshot();
+    }
+  }
   SAPIEN_PROFILE_BLOCK_END;
 }
 
@@ -1553,9 +1781,13 @@ void BatchedRenderSystem::refreshAndUploadCpuState() {
     }
   }
 
+  // Every changed environment's ambient must be in place before any rt_batch renderer uploads:
+  // one batched renderer serves every environment of the group and reads the ambient of all
+  // render scenes in one upload, so a later scene refreshed after it would keep its old ambient.
   for (uint32_t i : dirtyLightScenes) {
     auto const &selection = mRenderSceneSystems[i];
     auto const &renderScene = mRenderScenes[i];
+    renderScene->markShadowsDirty();
 
     // Multi-system scene groups copy the base system's ambient light at resolution
     // time; refresh it here so post-init ambient changes propagate. The alpha channel
@@ -1565,21 +1797,35 @@ void BatchedRenderSystem::refreshAndUploadCpuState() {
       auto current = renderScene->getAmbientLight();
       renderScene->setAmbientLight({base.r, base.g, base.b, current.a});
     }
+  }
 
+  std::unordered_set<BatchedCamera *> uploadedBatchRTRenderers;
+  for (uint32_t i : dirtyLightScenes) {
+    auto const &renderScene = mRenderScenes[i];
     for (auto const &batch : mCameraBatches) {
+      if (batch->mBatchRenderer) {
+        bool usesScene = false;
+        for (auto const &camera : batch->getCameras()) {
+          if (camera->getInternalRenderScene() == renderScene) {
+            usesScene = true;
+            break;
+          }
+        }
+        if (usesScene && uploadedBatchRTRenderers.insert(batch.get()).second) {
+          batch->mBatchRenderer->uploadSceneLightState();
+        }
+        continue;
+      }
       for (auto const &camera : batch->getCameras()) {
         if (camera->getInternalRenderScene() != renderScene) {
           continue;
         }
-        if (batch->mBatchRenderer) {
-          batch->mBatchRenderer->uploadSceneLightState();
-        } else {
-          camera->getInternalRenderer().uploadCpuSceneLightState();
-        }
+        camera->getInternalRenderer().uploadCpuSceneLightState();
       }
     }
 
     auto &versions = mLightStateVersions.at(i);
+    auto const &selection = mRenderSceneSystems[i];
     for (uint32_t j = 0; j < selection.size(); ++j) {
       versions[j] = selection[j]->getLightStateVersion();
     }
@@ -1592,7 +1838,8 @@ void BatchedRenderSystem::notifyUpdate() {
   cudaExternalSemaphoreSignalParams sigParams{};
   sigParams.flags = 0;
   sigParams.params.fence.value = ++mSemValue;
-  cudaSignalExternalSemaphoresAsync(&mCudaSem, &sigParams, 1, (cudaStream_t)mCudaStream);
+  checkCudaErrors(
+      cudaSignalExternalSemaphoresAsync(&mCudaSem, &sigParams, 1, (cudaStream_t)mCudaStream));
 #endif
   vk::PipelineStageFlags stage = vk::PipelineStageFlagBits::eAllCommands;
   mContext->getQueue().submit({}, mSem.get(), stage, mSemValue, {}, {}, {});
@@ -1662,6 +1909,9 @@ void BatchedRenderSystem::closeImpl() {
   for (auto const &body : mSealedStaticBodies) {
     body->internalReleaseStaticPoseSeal();
   }
+  for (auto const &body : mSealedGroupStateBodies) {
+    body->internalReleaseGroupStateSeal();
+  }
   for (auto const &pointCloud : mSealedPointClouds) {
     pointCloud->internalReleaseStaticPoseSeal();
   }
@@ -1672,6 +1922,7 @@ void BatchedRenderSystem::closeImpl() {
   mGpuSourcedBodies.clear();
   mSealedShapes.clear();
   mSealedStaticBodies.clear();
+  mSealedGroupStateBodies.clear();
   mSealedPointClouds.clear();
   mSealedLights.clear();
   mSystems.clear();

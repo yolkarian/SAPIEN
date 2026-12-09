@@ -47,8 +47,8 @@ vk::AccelerationStructureGeometryKHR SVMesh::getASGeometry(core::Context &contex
       vk::Format::eR32G32B32Sfloat, vertexAddress, getVertexSize(), mVertexCount,
       vk::IndexType::eUint32, indexAddress, {});
 
-  // Not opaque: any-hit handles transparency. It runs once per primitive and ray, because the
-  // rt shadow rays multiply their transmittance there.
+  // Not opaque: any-hit and the shadow ray queries handle transparency. Each runs once per
+  // primitive and ray, because the shadow rays multiply their transmittance per candidate.
   vk::AccelerationStructureGeometryKHR geom(vk::GeometryTypeKHR::eTriangles, trianglesData,
                                             vk::GeometryFlagBitsKHR::eNoDuplicateAnyHitInvocation);
   return geom;

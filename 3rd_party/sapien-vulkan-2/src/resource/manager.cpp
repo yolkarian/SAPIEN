@@ -126,7 +126,9 @@ SVResourceManager::CreateRTShaderPack(std::string const &dirname, ShaderDefines 
   mRTShaderPackRegistry[key] = shaderPack;
 
   setVertexLayout(shaderPack->computeCompatibleInputVertexLayout());
-  if (auto layout = shaderPack->computePrimitiveLayout()) {
+  // a pack without point sets (shadow_catcher) leaves the point layout to the packs that draw
+  // points, as batched packs do
+  if (auto layout = shaderPack->computePrimitiveLayout(); layout && !layout->elements.empty()) {
     setPrimitiveVertexLayout(layout);
   }
 
@@ -386,14 +388,6 @@ std::shared_ptr<SVModel> SVResourceManager::CreateModelFromFile(std::string cons
   return SVModel::FromPrototype(prototype);
 }
 
-std::shared_ptr<SVMetallicMaterial>
-SVResourceManager::createMetallicMaterial(glm::vec4 emission, glm::vec4 baseColor, float fresnel,
-                                          float roughness, float metallic, float transparency,
-                                          float ior) {
-  return std::make_shared<SVMetallicMaterial>(emission, baseColor, fresnel, roughness, metallic,
-                                              transparency, ior);
-}
-
 std::shared_ptr<resource::SVModel> SVResourceManager::createModel(
     std::vector<std::shared_ptr<resource::SVMesh>> const &meshes,
     std::vector<std::shared_ptr<resource::SVMaterial>> const &materials) {
@@ -461,7 +455,6 @@ void SVResourceManager::releaseGPUResourcesUnsafe() {
     for (auto &m : it.second) {
       for (auto &s : m->getShapes()) {
         s->mesh->removeFromDevice();
-        s->material->removeFromDevice();
       }
     }
   }

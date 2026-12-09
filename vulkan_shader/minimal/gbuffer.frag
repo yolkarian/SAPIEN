@@ -22,15 +22,10 @@ layout(set = 0, binding = 0) uniform CameraBuffer {
 #include "../common/scene.glsl"
 #undef SET_NUM
 
-#include "../common/lights.glsl"
-#include "../common/shadow.glsl"
+#include "../common/light_data.glsl"
 
 layout(set = 2, binding = 0) uniform SceneBuffer {
   vec4 ambientLight;
-  PointLight pointLights[10];
-  DirectionalLight directionalLights[3];
-  SpotLight spotLights[10];
-  SpotLight texturedLights[1];
 } sceneBuffer;
 
 struct LightBuffer {
@@ -44,22 +39,30 @@ struct LightBuffer {
 
 layout(set = 2, binding = 1) uniform ShadowBuffer {
   LightBuffer pointLightBuffers[60];
-  LightBuffer directionalLightBuffers[3];
+  LightBuffer directionalLightBuffers[9];
   LightBuffer spotLightBuffers[10];
   LightBuffer texturedLightBuffers[1];
 } shadowBuffer;
 
 layout(set = 2, binding = 2) uniform samplerCube samplerPointLightDepths[10];
-layout(set = 2, binding = 3) uniform sampler2D samplerDirectionalLightDepths[3];
+layout(set = 2, binding = 3) uniform sampler2DArray samplerDirectionalLightDepths[3];
 layout(set = 2, binding = 4) uniform sampler2D samplerSpotLightDepths[10];
 layout(set = 2, binding = 5) uniform sampler2D samplerTexturedLightDepths[1];
 layout(set = 2, binding = 6) uniform sampler2D samplerTexturedLightTextures[1];
 layout(set = 2, binding = 7) uniform samplerCube samplerEnvironment;
 layout(set = 2, binding = 8) uniform sampler2D samplerBRDFLUT;
+// sized by the light counts, see default/scene_set.glsl
+layout(set = 2, binding = 9) uniform PointLights {
+  PointLight l[NUM_POINT_LIGHTS + 1];
+} pointLights;
+layout(set = 2, binding = 10) uniform DirectionalLights {
+  DirectionalLight l[NUM_DIRECTIONAL_LIGHTS + 1];
+} directionalLights;
+layout(set = 2, binding = 11) uniform SpotLights {
+  SpotLight l[NUM_SPOT_LIGHTS + NUM_TEXTURED_LIGHT_SHADOWS + 1];
+} spotLights;
 
-vec4 world2camera(vec4 pos) {
-  return cameraBuffer.viewMatrix * pos;
-}
+#include "../common/raster_lighting.glsl"
 
 vec3 getBackgroundColor(vec3 texcoord) {
   texcoord = texcoord.xzy;
@@ -91,47 +94,51 @@ layout(location = 0) out vec4 outColorRaw;
 layout(location = 1) out ivec4 outPositionSegmentation;
 
 void main() {
-  int textureMask = material.textureMask;
-  vec4 emission;
+  vec3 emission = material.emissionColor * material.emissionStrength;
   vec4 albedo;
   vec4 frm;
 
-  if ((material.textureMask & 16) != 0) {
-    emission = texture(textures[nonuniformEXT(material.emissionTexture)], inUV * material.textureTransforms[4].zw + material.textureTransforms[4].xy);
-  } else {
-    emission = material.emission;
+  if (material.emissionTexture >= 0) {
+    emission *= texture(textures[nonuniformEXT(material.emissionTexture)], materialUV(material.textureTransforms[4], inUV)).rgb;
   }
 
-  if ((material.textureMask & 1) != 0) {
-    albedo = texture(textures[nonuniformEXT(material.baseColorTexture)], inUV * material.textureTransforms[0].zw + material.textureTransforms[0].xy);
-  } else {
-    albedo = material.baseColor;
+  albedo = material.baseColor;
+  float texelAlpha = 1.0;
+  if (material.baseColorTexture >= 0) {
+    vec4 texel = texture(textures[nonuniformEXT(material.baseColorTexture)], materialUV(material.textureTransforms[0], inUV));
+    albedo *= texel;
+    texelAlpha = texel.a;
   }
+  albedo.a = materialCoverage(material, texelAlpha);
 
   albedo.a *=  (1.f - instance.transparency);
 
   if (albedo.a == 0) {
     discard;
   }
+  albedo.rgb *= material.baseWeight;
 
-  frm.r = material.fresnel * 0.08;
-
-  if ((material.textureMask & 2) != 0) {
-    frm.g = texture(textures[nonuniformEXT(material.roughnessTexture)], inUV * material.textureTransforms[1].zw + material.textureTransforms[1].xy).r;
+  if (material.roughnessTexture >= 0) {
+    frm.g = texture(textures[nonuniformEXT(material.roughnessTexture)], materialUV(material.textureTransforms[1], inUV)).r;
   } else {
     frm.g = material.roughness;
   }
 
-  if ((material.textureMask & 8) != 0) {
-    frm.b = texture(textures[nonuniformEXT(material.metallicTexture)], inUV * material.textureTransforms[3].zw + material.textureTransforms[3].xy).r;
+  if (material.metallicTexture >= 0) {
+    frm.b = texture(textures[nonuniformEXT(material.metallicTexture)], materialUV(material.textureTransforms[3], inUV)).r;
   } else {
     frm.b = material.metallic;
   }
 
+  OpenPBR m = openpbrSurface(material, albedo.rgb, frm.b, frm.g, 0.0, false);
+  frm.r = materialDielectricF0(m.baseEta, 1.0);
+  frm.g = sapienRasterRoughness(m, frm.g, material.specularAnisotropy);
+  bool layered = openpbrHasLayers(m);
+
   vec3 normal;
   if (instance.shadeFlat == 0) {
-    if ((material.textureMask & 4) != 0) {
-      normal = normalize(inTbn * (texture(textures[nonuniformEXT(material.normalTexture)], inUV * material.textureTransforms[2].zw + material.textureTransforms[2].xy).xyz * 2 - 1));
+    if (material.normalTexture >= 0) {
+      normal = normalize(inTbn * (texture(textures[nonuniformEXT(material.normalTexture)], materialUV(material.textureTransforms[2], inUV)).xyz * 2 - 1));
     } else {
       normal = normalize(inTbn * vec3(0, 0, 1));
     }
@@ -141,9 +148,9 @@ void main() {
     normal = -normalize(cross(fdx.xyz, fdy.xyz));
   }
 
-  float specular = frm.x;
-  float roughness = frm.y;
-  float metallic = frm.z;
+  float specular = max(frm.x, 0.0);
+  float roughness = clamp(frm.y, 0.045, 1.0);
+  float metallic = clamp(frm.z, 0.0, 1.0);
 
   vec4 csPosition = inPosition;
   csPosition /= csPosition.w;
@@ -151,137 +158,40 @@ void main() {
   vec3 camDir = -normalize(csPosition.xyz);
 
   vec3 diffuseAlbedo = albedo.rgb * (1 - metallic);
-  vec3 fresnel = specular * (1 - metallic) + albedo.rgb * metallic;
+  vec3 fresnel = sapienBaseFresnel(m, albedo.rgb, specular, metallic);
 
-  vec3 color = emission.rgb;
-
-  // point light
-  for (int i = 0; i < NUM_POINT_LIGHT_SHADOWS; ++i) {
-    vec3 pos = world2camera(vec4(sceneBuffer.pointLights[i].position.xyz, 1.f)).xyz;
-    mat4 shadowProj = shadowBuffer.pointLightBuffers[6 * i].projectionMatrix;
-
-    vec3 l = pos - csPosition.xyz;
-    vec3 wsl = vec3(cameraBuffer.viewMatrixInverse * vec4(l, 0));
-
-    vec3 v = abs(wsl);
-    vec4 p = shadowProj * vec4(0, 0, -max(max(v.x, v.y), v.z), 1);
-    float pixelDepth = p.z / p.w;
-    float shadowDepth = texture(samplerPointLightDepths[i], wsl).x;
-
-    float visibility = step(pixelDepth - shadowDepth, 0);
-    color += visibility * computePointLight(
-        sceneBuffer.pointLights[i].emission.rgb,
-        l, normal, camDir, diffuseAlbedo, roughness, fresnel);
+  vec3 color = emission;
+  if (layered) {
+    color *= openpbrEmissionFactor(m, clamp(dot(normal, camDir), 1e-6, 1.0));
   }
 
-  for (int i = NUM_POINT_LIGHT_SHADOWS; i < NUM_POINT_LIGHTS; i++) {
-    vec3 pos = world2camera(vec4(sceneBuffer.pointLights[i].position.xyz, 1.f)).xyz;
-    vec3 l = pos - csPosition.xyz;
-    color += computePointLight(
-        sceneBuffer.pointLights[i].emission.rgb,
-        l, normal, camDir, diffuseAlbedo, roughness, fresnel);
+  sapienAddDirectLighting(color, csPosition.xyz, normal, camDir, diffuseAlbedo, roughness,
+                          fresnel, m, true);
+
+  // the material's occlusion texture darkens the indirect light
+  float occlusion = 1.0;
+  if (material.occlusionTexture >= 0) {
+    occlusion = mix(1.0, texture(textures[nonuniformEXT(material.occlusionTexture)], materialUV(material.textureTransforms[6], inUV)).r, material.occlusionStrength);
   }
-
-  // directional light
-  for (int i = 0; i < NUM_DIRECTIONAL_LIGHT_SHADOWS; ++i) {
-    mat4 shadowView = shadowBuffer.directionalLightBuffers[i].viewMatrix;
-    mat4 shadowProj = shadowBuffer.directionalLightBuffers[i].projectionMatrix;
-
-    vec3 lightDir = mat3(cameraBuffer.viewMatrix) * sceneBuffer.directionalLights[i].direction.xyz;
-
-    vec4 ssPosition = shadowView * cameraBuffer.viewMatrixInverse * vec4((csPosition.xyz), 1);
-    vec4 shadowMapCoord = shadowProj * ssPosition;
-    shadowMapCoord /= shadowMapCoord.w;
-    shadowMapCoord.xy = shadowMapCoord.xy * 0.5 + 0.5;
-
-    float resolution = textureSize(samplerDirectionalLightDepths[i], 0).x;
-    float visibility = ShadowMapPCF(
-        samplerDirectionalLightDepths[i], shadowMapCoord.xyz, resolution, 1 / resolution, 1);
-
-    color += visibility * computeDirectionalLight(
-        lightDir,
-        sceneBuffer.directionalLights[i].emission.rgb,
-        normal, camDir, diffuseAlbedo, roughness, fresnel);
-  }
-
-  for (int i = NUM_DIRECTIONAL_LIGHT_SHADOWS; i < NUM_DIRECTIONAL_LIGHTS; ++i) {
-    color += computeDirectionalLight(
-        mat3(cameraBuffer.viewMatrix) * sceneBuffer.directionalLights[i].direction.xyz,
-        sceneBuffer.directionalLights[i].emission.rgb,
-        normal, camDir, diffuseAlbedo, roughness, fresnel);
-  }
-
-  // spot light
-  for (int i = 0; i < NUM_SPOT_LIGHT_SHADOWS; ++i) {
-    mat4 shadowView = shadowBuffer.spotLightBuffers[i].viewMatrix;
-    mat4 shadowProj = shadowBuffer.spotLightBuffers[i].projectionMatrix;
-
-    vec3 pos = world2camera(vec4(sceneBuffer.spotLights[i].position.xyz, 1.f)).xyz;
-    vec3 centerDir = mat3(cameraBuffer.viewMatrix) * sceneBuffer.spotLights[i].direction.xyz;
-    vec3 l = pos - csPosition.xyz;
-
-    vec4 ssPosition = shadowView * cameraBuffer.viewMatrixInverse * vec4((csPosition.xyz), 1);
-    vec4 shadowMapCoord = shadowProj * ssPosition;
-    shadowMapCoord /= shadowMapCoord.w;
-    shadowMapCoord.xy = shadowMapCoord.xy * 0.5 + 0.5;
-
-    float resolution = textureSize(samplerSpotLightDepths[i], 0).x;
-    float visibility = ShadowMapPCF(
-        samplerSpotLightDepths[i], shadowMapCoord.xyz, resolution, 1 / resolution, 1);
-
-    color += visibility * computeSpotLight(
-        sceneBuffer.spotLights[i].emission.a,
-        sceneBuffer.spotLights[i].direction.a,
-        centerDir,
-        sceneBuffer.spotLights[i].emission.rgb,
-        l, normal, camDir, diffuseAlbedo, roughness, fresnel);
-  }
-
-  for (int i = NUM_SPOT_LIGHT_SHADOWS; i < NUM_SPOT_LIGHTS; ++i) {
-    vec3 pos = world2camera(vec4(sceneBuffer.spotLights[i].position.xyz, 1.f)).xyz;
-    vec3 l = pos - csPosition.xyz;
-    vec3 centerDir = mat3(cameraBuffer.viewMatrix) * sceneBuffer.spotLights[i].direction.xyz;
-    color += computeSpotLight(
-        sceneBuffer.spotLights[i].emission.a,
-        sceneBuffer.spotLights[i].direction.a,
-        centerDir,
-        sceneBuffer.spotLights[i].emission.rgb,
-        l, normal, camDir, diffuseAlbedo, roughness, fresnel);
-  }
-
-  for (int i = 0; i < NUM_TEXTURED_LIGHT_SHADOWS; ++i) {
-    mat4 shadowView = shadowBuffer.texturedLightBuffers[i].viewMatrix;
-    mat4 shadowProj = shadowBuffer.texturedLightBuffers[i].projectionMatrix;
-
-    vec3 pos = world2camera(vec4(sceneBuffer.texturedLights[i].position.xyz, 1.f)).xyz;
-    vec3 centerDir = mat3(cameraBuffer.viewMatrix) * sceneBuffer.texturedLights[i].direction.xyz;
-    vec3 l = pos - csPosition.xyz;
-
-    float bias = 0;
-
-    vec4 ssPosition = shadowView * cameraBuffer.viewMatrixInverse * vec4((csPosition.xyz), 1);
-    ssPosition.z += bias;
-    vec4 shadowMapCoord = shadowProj * ssPosition;
-    shadowMapCoord /= shadowMapCoord.w;
-    shadowMapCoord.xy = shadowMapCoord.xy * 0.5 + 0.5;
-
-    float resolution = textureSize(samplerTexturedLightDepths[i], 0).x;
-    float visibility = texture(samplerTexturedLightTextures[i], shadowMapCoord.xy).x;
-
-    color += visibility * computeSpotLight(
-        sceneBuffer.texturedLights[i].emission.a,
-        sceneBuffer.texturedLights[i].direction.a,
-        centerDir,
-        sceneBuffer.texturedLights[i].emission.rgb,
-        l, normal, camDir, diffuseAlbedo, roughness, fresnel);
-  }
-
   vec3 wnormal = mat3(cameraBuffer.viewMatrixInverse) * normal;
-  color += diffuseIBL(diffuseAlbedo, wnormal);
-  color += specularIBL(fresnel, roughness,
-                       wnormal,
-                       mat3(cameraBuffer.viewMatrixInverse) * camDir);
-  color += sceneBuffer.ambientLight.rgb * albedo.rgb;
+  vec3 worldCamDir = mat3(cameraBuffer.viewMatrixInverse) * camDir;
+  vec3 diffuseIndirect = occlusion * diffuseIBL(diffuseAlbedo, wnormal);
+  vec3 specularIndirect =
+      mix(1.0, occlusion, roughness) * specularIBL(fresnel, roughness, wnormal, worldCamDir);
+  vec3 ambientIndirect = occlusion * sceneBuffer.ambientLight.rgb * albedo.rgb;
+  if (layered) {
+    float coatRoughness = sqrt(m.coatAlpha);
+    vec3 irradiance = occlusion * (diffuseIBL(vec3(1.0), wnormal) + sceneBuffer.ambientLight.rgb);
+    vec3 coatReflection = mix(1.0, occlusion, coatRoughness) *
+                          specularIBL(vec3(sapienCoatF0(m)), coatRoughness, wnormal, worldCamDir);
+    color += sapienLayeredIndirect(diffuseIndirect + specularIndirect + ambientIndirect, m,
+                                   clamp(dot(wnormal, worldCamDir), 1e-6, 1.0), irradiance,
+                                   coatReflection);
+  } else {
+    color += diffuseIndirect;
+    color += specularIndirect;
+    color += ambientIndirect;
+  }
 
   outColorRaw = vec4(clamp(pow(color, vec3(1/2.2)), vec3(0), vec3(1)), albedo.a);
   outPositionSegmentation = ivec4(ivec3(inPosition * 1000), inSegmentation[1]);

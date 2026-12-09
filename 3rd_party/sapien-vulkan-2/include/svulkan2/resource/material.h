@@ -1,175 +1,196 @@
 #pragma once
 #include "svulkan2/common/glm.h"
-#include "svulkan2/core/allocator.h"
-#include "svulkan2/core/descriptor_pool.h"
 #include "texture.h"
+#include <array>
+#include <cstddef>
 
 namespace svulkan2 {
-
-namespace core {
-class Context;
-class Buffer;
-} // namespace core
-
 namespace resource {
 
-inline void setBit(int &number, int bit) { number |= 1 << bit; }
-inline void unsetBit(int &number, int bit) { number &= ~(1 << bit); }
-inline int getBit(int number, int bit) { return (number >> bit) & 1; }
-
-/** Device-independent material; its buffer lives per device (Context) and is refreshed on upload
- *  when the material changed. Renderers gather materials into their own scene tables. */
+/** Device-independent material. Renderers pack materials into their own scene tables
+ *  (svulkan2/scene/material_data.h) and upload the textures to their devices. */
 class SVMaterial {
 public:
-  virtual void uploadToDevice(core::Context &context) = 0;
-  /** release the device state of every device */
-  virtual void removeFromDevice() = 0;
+  /** The effective geometry coverage of the surface: 1 when the material covers the whole
+   *  surface, 0 when its alpha mode cuts it out entirely, otherwise the alpha of a blended
+   *  surface. Renderers route a draw by it (0 skips the draw, 1 keeps the opaque pass, in
+   *  between needs the translucent pass); 0 and 1 say nothing about per-texel coverage, so a
+   *  MASK material whose texture has holes still reports 1. */
   virtual float getOpacity() const = 0;
 
   virtual ~SVMaterial() = default;
 
-  void setCullMode(vk::CullModeFlagBits cullMode) { mCullMode = cullMode; }
+  virtual void setCullMode(vk::CullModeFlagBits cullMode) { mCullMode = cullMode; }
   vk::CullModeFlagBits getCullMode() const { return mCullMode; }
 
 protected:
   vk::CullModeFlagBits mCullMode{vk::CullModeFlagBits::eBack};
 };
 
+/** The first batch of the OpenPBR Surface 1.1 parameters (base, specular, transmission, coat,
+ *  fuzz, emission, geometry); the names follow OpenPBR except where SAPIEN kept its own:
+ *  metallic = base_metalness, roughness = specular_roughness, ior = specular_ior,
+ *  emission strength = emission_luminance (a plain radiance multiplier, not nits). */
 class SVMetallicMaterial : public SVMaterial {
 public:
-  enum TextureBit {
+  /** texture slot, also the index of its UV transform */
+  enum TextureSlot {
     eBaseColor = 0,
     eRoughness = 1,
     eNormal = 2,
     eMetallic = 3,
     eEmission = 4,
-    eTransmission = 5
+    eTransmission = 5,
+    eOcclusion = 6,
+    eTextureSlotCount = 7
   };
 
+  /** glTF's alphaMode: how base_color.a (and the base colour texture's alpha) becomes the
+   *  geometry coverage of a surface. OPAQUE ignores both; MASK cuts the surface out where the
+   *  alpha is below alphaCutoff; BLEND keeps the alpha as a stochastic coverage. */
+  enum AlphaModeInt { eAlphaOpaque = 0, eAlphaMask = 1, eAlphaBlend = 2 };
+
+  /** The device-independent parameters: the first 256 bytes of scene::GpuMaterial and of
+   *  `Material` in vulkan_shader/common/material.glsl. Defaults are OpenPBR's except
+   *  base_color (white) and the specular roughness (0.45), SAPIEN's previous defaults. */
   struct Buffer {
-    glm::vec4 emission{};
-    glm::vec4 baseColor{};
-    float fresnel{};
-    float roughness{};
-    float metallic{};
-    float transmission{};
-    float ior{};
-    float transmissionRoughness{};
-    int textureMask{};
-    int padding1;
-    glm::vec4 textureTransform[6] = {
-        {0, 0, 1, 1}, {0, 0, 1, 1}, {0, 0, 1, 1}, {0, 0, 1, 1}, {0, 0, 1, 1}, {0, 0, 1, 1},
-    };
-  } mBuffer{};
-
-private:
-  std::shared_ptr<SVTexture> mBaseColorTexture;
-  std::shared_ptr<SVTexture> mRoughnessTexture;
-  std::shared_ptr<SVTexture> mNormalTexture;
-  std::shared_ptr<SVTexture> mMetallicTexture;
-  std::shared_ptr<SVTexture> mEmissionTexture;
-  std::shared_ptr<SVTexture> mTransmissionTexture;
-
-  struct DeviceState {
-    std::shared_ptr<core::Context> context; // keeps the device alive
-    std::unique_ptr<core::Buffer> buffer;
-    uint64_t bufferVersion{};  // mBufferVersion last written to `buffer`
-    uint64_t textureVersion{}; // mTextureVersion whose textures were last uploaded
+    glm::vec4 baseColor{1, 1, 1, 1}; // rgb base_color, a geometry_opacity
+    glm::vec3 emissionColor{0, 0, 0};
+    float emissionStrength{0};
+    glm::vec3 specularColor{1, 1, 1};
+    float specularWeight{1};
+    glm::vec3 transmissionColor{1, 1, 1};
+    float transmissionWeight{0};
+    glm::vec3 coatColor{1, 1, 1};
+    float coatWeight{0};
+    glm::vec3 fuzzColor{1, 1, 1};
+    float fuzzWeight{0};
+    float baseWeight{1};
+    float metallic{0};
+    float roughness{0.45f};
+    float ior{1.5f};
+    float specularAnisotropy{0};
+    float transmissionDepth{0};
+    float coatRoughness{0};
+    float coatIor{1.6f};
+    float fuzzRoughness{0.5f};
+    int thinWalled{0};
+    // glTF occlusionTexture.strength: occlusion = mix(1, texture, strength)
+    float occlusionStrength{1};
+    int padding{};
+    // offset xy, scale zw of the UVs of each texture slot
+    std::array<glm::vec4, eTextureSlotCount> textureTransforms{
+        glm::vec4{0, 0, 1, 1}, glm::vec4{0, 0, 1, 1}, glm::vec4{0, 0, 1, 1},
+        glm::vec4{0, 0, 1, 1}, glm::vec4{0, 0, 1, 1}, glm::vec4{0, 0, 1, 1},
+        glm::vec4{0, 0, 1, 1}};
   };
-  core::PerContext<DeviceState> mDeviceStates;
-  /** bumped by every setter of the matching kind; devices upload when behind */
-  uint64_t mBufferVersion{1};
-  uint64_t mTextureVersion{1};
+  static_assert(sizeof(Buffer) == 256, "Material Buffer layout");
+  static_assert(offsetof(Buffer, baseWeight) == 96, "Material Buffer layout");
+  static_assert(offsetof(Buffer, textureTransforms) == 144, "Material Buffer layout");
+  static_assert(offsetof(Buffer, occlusionStrength) == 136, "Material Buffer layout");
 
-  std::vector<std::shared_ptr<core::Context>> deviceContexts();
-  /** bump the version and re-upload to every device holding the material */
-  void bufferChanged();
-  void texturesChanged();
+  SVMetallicMaterial() = default;
 
-public:
-  SVMetallicMaterial(glm::vec4 emission = {0, 0, 0, 1}, glm::vec4 baseColor = {0, 0, 0, 1},
-                     float fresnel = 0, float roughness = 1, float metallic = 0,
-                     float transparency = 0, float ior = 1.f, float transmissionRoughness = 0.f);
-
-  void setEmission(glm::vec4 emission);
+  void setEmission(glm::vec4 emission); // rgb colour, a strength
   glm::vec4 getEmission() const;
-
-  void setBaseColor(glm::vec4 baseColor);
-  glm::vec4 getBaseColor() const;
-
-  void setRoughness(float roughness);
-  float getRoughness() const;
-
-  void setFresnel(float fresnel);
-  float getFresnel() const;
-
+  void setBaseColor(glm::vec4 baseColor); // rgb colour, a opacity
+  glm::vec4 getBaseColor() const { return mBuffer.baseColor; }
+  void setBaseWeight(float weight);
+  float getBaseWeight() const { return mBuffer.baseWeight; }
   void setMetallic(float metallic);
-  float getMetallic() const;
+  float getMetallic() const { return mBuffer.metallic; }
 
-  void setTransmission(float transmission);
-  float getTransmission() const;
-
+  void setSpecularWeight(float weight);
+  float getSpecularWeight() const { return mBuffer.specularWeight; }
+  void setSpecularColor(glm::vec3 color);
+  glm::vec3 getSpecularColor() const { return mBuffer.specularColor; }
+  void setRoughness(float roughness);
+  float getRoughness() const { return mBuffer.roughness; }
+  void setSpecularAnisotropy(float anisotropy);
+  float getSpecularAnisotropy() const { return mBuffer.specularAnisotropy; }
   void setIor(float ior);
-  float getIor() const;
+  float getIor() const { return mBuffer.ior; }
 
-  void setTransmissionRoughness(float roughness);
-  float getTransmissionRoughness() const;
+  void setTransmission(float weight);
+  float getTransmission() const { return mBuffer.transmissionWeight; }
+  void setTransmissionColor(glm::vec3 color);
+  glm::vec3 getTransmissionColor() const { return mBuffer.transmissionColor; }
+  void setTransmissionDepth(float depth);
+  float getTransmissionDepth() const { return mBuffer.transmissionDepth; }
 
-  void setBaseColorTexture(std::shared_ptr<SVTexture> texture);
-  void setRoughnessTexture(std::shared_ptr<SVTexture> texture);
-  void setNormalTexture(std::shared_ptr<SVTexture> texture);
-  void setMetallicTexture(std::shared_ptr<SVTexture> texture);
-  void setEmissionTexture(std::shared_ptr<SVTexture> texture);
-  void setTransmissionTexture(std::shared_ptr<SVTexture> texture);
+  void setCoatWeight(float weight);
+  float getCoatWeight() const { return mBuffer.coatWeight; }
+  void setCoatColor(glm::vec3 color);
+  glm::vec3 getCoatColor() const { return mBuffer.coatColor; }
+  void setCoatRoughness(float roughness);
+  float getCoatRoughness() const { return mBuffer.coatRoughness; }
+  void setCoatIor(float ior);
+  float getCoatIor() const { return mBuffer.coatIor; }
 
-  void setBaseColorTextureTransform(glm::vec4 const &transform);
-  void setRoughnessTextureTransform(glm::vec4 const &transform);
-  void setNormalTextureTransform(glm::vec4 const &transform);
-  void setMetallicTextureTransform(glm::vec4 const &transform);
-  void setEmissionTextureTransform(glm::vec4 const &transform);
-  void setTransmissionTextureTransform(glm::vec4 const &transform);
+  void setFuzzWeight(float weight);
+  float getFuzzWeight() const { return mBuffer.fuzzWeight; }
+  void setFuzzColor(glm::vec3 color);
+  glm::vec3 getFuzzColor() const { return mBuffer.fuzzColor; }
+  void setFuzzRoughness(float roughness);
+  float getFuzzRoughness() const { return mBuffer.fuzzRoughness; }
 
-  glm::vec4 getBaseColorTextureTransform() const;
-  glm::vec4 getRoughnessTextureTransform() const;
-  glm::vec4 getNormalTextureTransform() const;
-  glm::vec4 getMetallicTextureTransform() const;
-  glm::vec4 getEmissionTextureTransform() const;
-  glm::vec4 getTransmissionTextureTransform() const;
+  void setThinWalled(bool thinWalled);
+  bool getThinWalled() const { return mBuffer.thinWalled != 0; }
+  void setOcclusionStrength(float strength);
+  float getOcclusionStrength() const { return mBuffer.occlusionStrength; }
 
-  // TODO: getters
-  std::shared_ptr<SVTexture> getBaseColorTexture() const;
-  std::shared_ptr<SVTexture> getRoughnessTexture() const;
-  std::shared_ptr<SVTexture> getNormalTexture() const;
-  std::shared_ptr<SVTexture> getMetallicTexture() const;
-  std::shared_ptr<SVTexture> getEmissionTexture() const;
-  std::shared_ptr<SVTexture> getTransmissionTexture() const;
+  void setAlphaMode(AlphaModeInt mode) { mAlphaMode = mode; changed(); }
+  AlphaModeInt getAlphaMode() const { return mAlphaMode; }
+  void setAlphaCutoff(float cutoff) { mAlphaCutoff = cutoff; changed(); }
+  float getAlphaCutoff() const { return mAlphaCutoff; }
+  /** 1 when base_color (factor and texture) tints transmitted light, glTF
+   *  KHR_materials_transmission's behaviour; 0 for OpenPBR's transmission_color and volume
+   *  attenuation only. */
+  void setTransmissionTintByBaseColor(bool tint) {
+    mTransmissionTintByBaseColor = tint;
+    changed();
+  }
+  bool getTransmissionTintByBaseColor() const { return mTransmissionTintByBaseColor; }
+  /** 1 when both faces are visible (cull mode none) */
+  int getTwoSided() const { return getCullMode() == vk::CullModeFlagBits::eNone ? 1 : 0; }
 
-  void setTextures(std::shared_ptr<SVTexture> baseColorTexture,
-                   std::shared_ptr<SVTexture> roughnessTexture,
-                   std::shared_ptr<SVTexture> normalTexture,
-                   std::shared_ptr<SVTexture> metallicTexture,
-                   std::shared_ptr<SVTexture> emissionTexture,
-                   std::shared_ptr<SVTexture> transmissionTexture);
-  void uploadToDevice(core::Context &context) override;
-  void removeFromDevice() override;
-  inline float getOpacity() const override { return mBuffer.baseColor.a; }
+  void setTexture(TextureSlot slot, std::shared_ptr<SVTexture> texture);
+  std::shared_ptr<SVTexture> getTexture(TextureSlot slot) const { return mTextures.at(slot); }
+  void setTextureTransform(TextureSlot slot, glm::vec4 const &transform);
+  glm::vec4 getTextureTransform(TextureSlot slot) const {
+    return mBuffer.textureTransforms.at(slot);
+  }
 
-  /** The device-independent POD uploaded to the per-device buffer. Also the layout of one
-   *  element of the scene-wide materials[] SSBO (the first 160 bytes). */
+  /** The coverage of the base colour alpha under the alpha mode: OPAQUE covers the whole surface
+   *  (base_color.a is ignored), MASK cuts out the base colour alpha below alphaCutoff and keeps
+   *  the rest, BLEND keeps the alpha as a stochastic coverage. Only the base colour factor is
+   *  known here; the base colour texture's alpha is per texel and cannot cut out the draw. */
+  float getOpacity() const override;
+  void setCullMode(vk::CullModeFlagBits cullMode) override;
+
   inline Buffer const &getBuffer() const { return mBuffer; }
   /** Process-wide stamp of the most recent edit to any material; renderers use it to decide
-   *  whether their scene-wide materials[] buffer needs rebuilding. */
+   *  whether their material tables need repacking. */
   static uint64_t getGlobalVersion();
-
-  /** this device's uniform buffer; throws when the material is not uploaded there */
-  core::Buffer &getDeviceBuffer(core::Context const &context) const;
+  /** a new material with the same parameters, textures and cull mode */
+  std::shared_ptr<SVMetallicMaterial> clone() const;
 
   SVMetallicMaterial(SVMetallicMaterial const &) = delete;
   SVMetallicMaterial &operator=(SVMetallicMaterial const &) = delete;
   SVMetallicMaterial(SVMetallicMaterial const &&) = delete;
   SVMetallicMaterial &operator=(SVMetallicMaterial const &&) = delete;
 
-  virtual ~SVMetallicMaterial();
+  ~SVMetallicMaterial() override = default;
+
+private:
+  Buffer mBuffer{};
+  std::array<std::shared_ptr<SVTexture>, eTextureSlotCount> mTextures;
+  AlphaModeInt mAlphaMode{eAlphaBlend};
+  float mAlphaCutoff{0.5f};
+  bool mTransmissionTintByBaseColor{false};
+
+  /** every edit bumps the process-wide version renderers compare to repack their tables */
+  void changed();
 };
 
 } // namespace resource

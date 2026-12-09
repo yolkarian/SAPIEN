@@ -65,6 +65,29 @@ class TestLight(unittest.TestCase):
         l.set_shadow_half_size(9)
         self.assertAlmostEqual(l.get_shadow_half_size(), 9)
 
+        self.assertAlmostEqual(l.softness, 0.0)
+        l.softness = 0.05
+        self.assertAlmostEqual(l.softness, 0.05)
+        l.set_softness(0.1)
+        self.assertAlmostEqual(l.get_softness(), 0.1)
+        # NaN and inf would make every ray-traced shadow ray toward the light NaN
+        for invalid in (-0.01, float("nan"), float("inf")):
+            with self.assertRaises(RuntimeError):
+                l.softness = invalid
+        self.assertAlmostEqual(l.softness, 0.1)
+
+    def test_point(self):
+        l = sapien.render.RenderPointLightComponent()
+        self.assertAlmostEqual(l.radius, 0.0)
+        l.radius = 0.2
+        self.assertAlmostEqual(l.radius, 0.2)
+        l.set_radius(0.35)
+        self.assertAlmostEqual(l.get_radius(), 0.35)
+        for invalid in (-0.1, float("nan"), float("inf")):
+            with self.assertRaises(RuntimeError):
+                l.radius = invalid
+        self.assertAlmostEqual(l.radius, 0.35)
+
     def test_spot(self):
         l = sapien.render.RenderSpotLightComponent()
         l.inner_fov = 0.1
@@ -76,6 +99,16 @@ class TestLight(unittest.TestCase):
         l.set_outer_fov(0.4)
         self.assertAlmostEqual(l.get_inner_fov(), 0.2)
         self.assertAlmostEqual(l.get_outer_fov(), 0.4)
+
+        self.assertAlmostEqual(l.radius, 0.0)
+        l.radius = 0.15
+        self.assertAlmostEqual(l.radius, 0.15)
+        l.set_radius(0.25)
+        self.assertAlmostEqual(l.get_radius(), 0.25)
+        for invalid in (-0.1, float("nan"), float("inf")):
+            with self.assertRaises(RuntimeError):
+                l.radius = invalid
+        self.assertAlmostEqual(l.radius, 0.25)
 
     def test_parallelogram(self):
         l = sapien.render.RenderParallelogramLightComponent()

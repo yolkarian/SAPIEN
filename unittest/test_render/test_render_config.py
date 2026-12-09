@@ -3,8 +3,11 @@ presets and the shader variants of pack.json."""
 
 import json
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -17,13 +20,13 @@ SIZE = 48
 BUILTIN_PACKS = {
     "default": {
         "exposure": ("uniform", "float", 1.0, 0.0, None),
-        "toneMapper": ("uniform", "int", 2, 0.0, 2.0),
+        "toneMapper": ("uniform", "int", 2, 0.0, 5.0),
         "ambientOcclusionStrength": ("uniform", "float", 0.65, 0.0, None),
         "ambientOcclusionRadius": ("uniform", "float", 0.3, 0.0, None),
     },
     "vr_default": {
         "exposure": ("uniform", "float", 1.0, 0.0, None),
-        "toneMapper": ("uniform", "int", 2, 0.0, 2.0),
+        "toneMapper": ("uniform", "int", 2, 0.0, 5.0),
         "ambientOcclusionStrength": ("uniform", "float", 0.65, 0.0, None),
         "ambientOcclusionRadius": ("uniform", "float", 0.3, 0.0, None),
     },
@@ -41,7 +44,28 @@ BUILTIN_PACKS = {
         "clampIndirect": ("uniform", "float", 0.0, 0.0, None),
         "lightSampling": ("variant", "enum", "mis", None, None),
         "exposure": ("uniform", "float", 1.0, 0.0, None),
-        "toneMapper": ("uniform", "int", 2, 0.0, 2.0),
+        "toneMapper": ("uniform", "int", 2, 0.0, 5.0),
+        "bloomIntensity": ("uniform", "float", 0.0, 0.0, None),
+        "bloomThreshold": ("uniform", "float", 1.0, 0.0, None),
+        "bloomRadius": ("uniform", "float", 4.0, 0.5, 8.0),
+        "bloomKnee": ("uniform", "float", 0.5, 0.0, 1.0),
+        "exposureEV": ("uniform", "float", 0.0, None, None),
+        "whiteBalanceTemp": ("uniform", "float", 6500.0, 1500.0, 25000.0),
+        "whiteBalanceTint": ("uniform", "float", 0.0, -1.0, 1.0),
+        "contrast": ("uniform", "float", 1.0, 0.0, None),
+        "saturation": ("uniform", "float", 1.0, 0.0, None),
+        "cdlSlope": ("uniform", "float", 1.0, 0.0, None),
+        "cdlOffset": ("uniform", "float", 0.0, None, None),
+        "cdlPower": ("uniform", "float", 1.0, 0.01, None),
+        "lensDistortionK1": ("uniform", "float", 0.0, None, None),
+        "lensDistortionK2": ("uniform", "float", 0.0, None, None),
+        "chromaticAberration": ("uniform", "float", 0.0, None, None),
+        "vignetteStrength": ("uniform", "float", 0.0, 0.0, None),
+        "vignetteSmoothness": ("uniform", "float", 0.5, 0.01, 2.0),
+        "filmGrain": ("uniform", "float", 0.0, 0.0, None),
+        "sensorReadNoise": ("uniform", "float", 0.0, 0.0, None),
+        "sensorShotNoise": ("uniform", "float", 0.0, 0.0, None),
+        "noiseSeed": ("uniform", "int", 0, None, None),
     },
     "shadow_catcher": {
         "spp": ("uniform", "int", 32, 1.0, None),
@@ -51,11 +75,11 @@ BUILTIN_PACKS = {
         "russianRoulette": ("uniform", "bool", True, None, None),
         "russianRouletteMinBounces": ("uniform", "int", 2, 0.0, None),
         "exposure": ("uniform", "float", 1.0, 0.0, None),
-        "toneMapper": ("uniform", "int", 2, 0.0, 2.0),
+        "toneMapper": ("uniform", "int", 2, 0.0, 5.0),
     },
     "rt_batch": {
         "exposure": ("uniform", "float", 1.0, 0.0, None),
-        "toneMapper": ("uniform", "int", 0, 0.0, 2.0),
+        "toneMapper": ("uniform", "int", 0, 0.0, 5.0),
         "spp": ("uniform", "int", 1, 1.0, 32.0),
         "shading": ("variant", "enum", "lambert", None, None),
         "shadows": ("variant", "bool", False, None, None),
@@ -71,6 +95,10 @@ CAMERA_PACKS = ["default", "vr_default", "point", "minimal", "trivial", "vertex_
 SHADING_PACKS = ["default", "vr_default", "rt"]
 # packs no per-camera renderer exists for
 NON_CAMERA_PACKS = ["rt_batch"]
+# packs whose vertex inputs differ from the others' (`vertex_color` adds `color`): one render
+# engine holds one vertex layout, and the engine outlives a scene whenever something keeps it,
+# such as the default ground texture cached by `Scene.add_ground`, so they render in a new process
+FRESH_ENGINE_PACKS = ["vertex_color"]
 
 
 def build_box_scene(scene: sapien.Scene) -> None:
@@ -83,6 +111,20 @@ def build_box_scene(scene: sapien.Scene) -> None:
         material=sapien.render.RenderMaterial(base_color=[1.0, 0.0, 0.0, 1.0]),
     )
     builder.build_kinematic(name="box")
+
+
+def render_defaults(pack: str) -> np.ndarray:
+    """`Color` of the box scene seen by a camera of `pack` with the pack's defaults."""
+    config = sapien.render.RenderConfig(pack)
+    if config.is_ray_tracing:
+        config.denoiser = "none"
+    with sapien.Scene() as scene:
+        build_box_scene(scene)
+        camera = scene.add_camera("camera", SIZE, SIZE, 1.0, 0.1, 20.0, render_config=config)
+        camera.entity.pose = sapien.Pose([-3.0, 0.0, 0.0])
+        scene.update_render()
+        camera.take_picture()
+        return camera.get_picture("Color")
 
 
 def copy_trivial_pack(directory: str, manifest: dict | None = None) -> Path:
@@ -146,23 +188,29 @@ class TestPackParameters(unittest.TestCase):
         defaults instead of raising about an undeclared uniform."""
         for pack in CAMERA_PACKS:
             with self.subTest(pack=pack):
-                config = sapien.render.RenderConfig(pack)
-                if config.is_ray_tracing:
-                    config.denoiser = "none"
-                with sapien.Scene() as scene:
-                    build_box_scene(scene)
-                    camera = scene.add_camera(
-                        "camera", SIZE, SIZE, 1.0, 0.1, 20.0, render_config=config
+                if pack in FRESH_ENGINE_PACKS:
+                    script = (
+                        "import numpy as np\n"
+                        "from test_render.test_render_config import SIZE, render_defaults\n"
+                        f"picture = render_defaults({pack!r})\n"
+                        "assert picture.shape == (SIZE, SIZE, 4), picture.shape\n"
+                        "assert np.all(np.isfinite(picture))\n"
                     )
-                    camera.entity.pose = sapien.Pose([-3.0, 0.0, 0.0])
-                    scene.update_render()
-                    camera.take_picture()
-                    picture = camera.get_picture("Color")
-                    self.assertEqual(picture.shape, (SIZE, SIZE, 4))
-                    self.assertTrue(np.all(np.isfinite(picture)))
-                    if pack in SHADING_PACKS:
-                        center = picture[SIZE // 2, SIZE // 2, :3]
-                        self.assertGreater(float(center[0]), 0.1)
+                    result = subprocess.run(
+                        [sys.executable, "-c", script],
+                        cwd=Path(__file__).resolve().parents[1],
+                        capture_output=True,
+                        text=True,
+                        timeout=300,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    continue
+                picture = render_defaults(pack)
+                self.assertEqual(picture.shape, (SIZE, SIZE, 4))
+                self.assertTrue(np.all(np.isfinite(picture)))
+                if pack in SHADING_PACKS:
+                    center = picture[SIZE // 2, SIZE // 2, :3]
+                    self.assertGreater(float(center[0]), 0.1)
 
     def test_a_batch_pack_has_no_per_camera_renderer(self) -> None:
         for pack in NON_CAMERA_PACKS:
@@ -201,7 +249,7 @@ class TestAssignmentValidation(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "spp.*minimum"):
             config["spp"] = 0
         with self.assertRaisesRegex(RuntimeError, "toneMapper.*maximum"):
-            config["toneMapper"] = 3
+            config["toneMapper"] = 6
         self.assertNotIn("spp", config)
 
     def test_int_is_accepted_for_a_float_parameter_and_stored_as_float(self) -> None:
@@ -663,6 +711,9 @@ class TestViewerRenderPanel(unittest.TestCase):
             # the real renderer rejects a value its pack does not accept
             self.render_config[name] = value
 
+        def set_render_config(self, config: "sapien.render.RenderConfig") -> None:
+            self.render_config = config
+
     class _Viewer:
         def __init__(self, config: "sapien.render.RenderConfig"):
             self.window = TestViewerRenderPanel._Window(config)
@@ -729,6 +780,172 @@ class TestViewerRenderPanel(unittest.TestCase):
         self.assertIn("default", names)
         self.assertIn("rt", names)
 
+    def test_pack_list_warns_about_a_pack_it_cannot_load(self) -> None:
+        """A broken pack.json is skipped by name, not silently dropped from the shader list."""
+        from sapien.utils.viewer.render_window import list_window_packs
+
+        with tempfile.TemporaryDirectory() as directory:
+            for name, manifest in (
+                ("good", '{"parameters": {}, "presets": {}, "post": []}'),
+                ("broken", '{"parameters": '),
+            ):
+                pack = Path(directory) / name
+                pack.mkdir()
+                (pack / "gbuffer.vert").write_text("")
+                (pack / "pack.json").write_text(manifest)
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
+                packs = list_window_packs(Path(directory))
+        self.assertEqual([(p.name, kind) for p, kind in packs], [("good", "rast")])
+        self.assertEqual(len(caught), 1)
+        self.assertIn("broken", str(caught[0].message))
+        self.assertIn("not valid JSON", str(caught[0].message))
+
+    def test_switching_shader_rebuilds_widgets_and_widget_binding_absorbs_range_error(self) -> None:
+        from sapien.utils.viewer.render_window import RenderOptionsWindow, _ParameterBinding
+
+        try:
+            import sapien.internal_renderer  # noqa: F401
+        except ImportError:  # pragma: no cover
+            self.skipTest("the internal renderer widgets are not available")
+
+        config = sapien.render.RenderConfig("default")
+        panel = RenderOptionsWindow()
+        panel.init(self._Viewer(config))
+        panel.build()
+        self.assertIsNotNone(panel.ui_window)
+
+        # Out-of-range UI widget edits must revert silently without crashing the loop.
+        binding = _ParameterBinding(panel, "toneMapper")
+        panel.set_parameter("toneMapper", 1)
+        binding.value = 9
+        self.assertEqual(binding.value, 1)
+
+        # Switching packs invalidates ui_window so the next build() matches the new pack.
+        rt_index = panel.shader_name_list.index("rt")
+        panel.set_shader(rt_index)
+        self.assertIsNone(panel.ui_window)
+        self.assertTrue(panel.is_rt)
+        panel.build()
+        self.assertIsNotNone(panel.ui_window)
+        self.assertEqual(panel.get_parameter("spp"), 32)
+        panel.set_parameter("spp", 8)
+        self.assertEqual(panel.get_parameter("spp"), 8)
+
+    def test_a_pack_switch_from_the_combo_waits_for_the_frame_to_end(self) -> None:
+        """The Shader combo's callback runs while this frame's widgets are still being built;
+        the parameter widgets after it must keep reading the pack they were built for. Switching
+        right in the callback made them read parameters the new pack does not declare, which
+        raised out of the window's render. The switch now happens in before_render()."""
+        from sapien.utils.viewer.render_window import RenderOptionsWindow, _ParameterBinding
+
+        config = sapien.render.RenderConfig("default")
+        panel = RenderOptionsWindow()
+        panel.init(self._Viewer(config))
+        # a widget of this frame bound to a parameter only `default` declares
+        stale = _ParameterBinding(panel, "ambientOcclusionStrength")
+
+        panel.request_shader(panel.shader_name_list.index("rt"))  # what the combo calls
+        self.assertAlmostEqual(stale.value, 0.65, places=6)
+        self.assertFalse(panel.is_rt)
+
+        panel.before_render()
+        self.assertTrue(panel.is_rt)
+        self.assertIsNone(panel.ui_window)
+        self.assertEqual(panel.get_parameter("spp"), 32)
+        panel.before_render()  # a request is applied once
+        self.assertTrue(panel.is_rt)
+
+    def test_control_window_guards_missing_segmentation_and_batch_camera(self) -> None:
+        try:
+            from sapien.utils.viewer.control_window import ControlWindow
+        except ImportError as exc:
+            self.skipTest(f"ControlWindow dependencies unavailable: {exc}")
+
+        class _ClickWindow:
+            display_picture_names = ["Color"]
+            size = [200, 100]
+            mouse_position = [50, 25]
+
+            def mouse_click(self, _button: int) -> bool:
+                return True
+
+            def get_picture_size(self, name: str):
+                raise RuntimeError(f'render target "{name}" is not available')
+
+        ctrl = ControlWindow()
+        ctrl.viewer = type("_V", (), {"window": _ClickWindow(), "scenes": [object()]})()
+        picked = []
+        ctrl.register_click_handler(lambda _viewer, x, y: picked.append((x, y)) or True)
+        ctrl._handle_click()  # must return early when Segmentation is absent
+        self.assertEqual(picked, [])
+
+        class _PackedWindow(_ClickWindow):
+            def get_picture_size(self, name: str):
+                return [400, 200]
+
+            def get_picture_pixel(self, name: str, x: int, y: int):
+                raise AssertionError(f"the handler must pick before reading {name}")
+
+        ctrl.viewer = type("_V", (), {"window": _PackedWindow(), "scenes": [object()]})()
+        ctrl._handle_click()
+        self.assertEqual(picked, [(100, 50)])  # the handler sees target-space pixels
+
+        cleared = []
+
+        class _BatchCam:
+            render_config = sapien.render.RenderConfig("rt_batch")
+
+            def take_picture(self):
+                raise AssertionError("rt_batch camera has no per-camera renderer")
+
+        ctrl.ui_window = object()
+        ctrl.focused_camera = _BatchCam()
+        ctrl.ui_camera_image = type("_Img", (), {"Clear": lambda _self: cleared.append(True)})()
+        ctrl.build()
+        self.assertEqual(cleared, [True])
+
+    def test_control_window_gpu_pick_reads_segmentation_outside_display_names(self) -> None:
+        try:
+            from sapien.utils.viewer.control_window import ControlWindow
+        except ImportError as exc:
+            self.skipTest(f"ControlWindow dependencies unavailable: {exc}")
+
+        class _Window:
+            ctrl = True
+            # a uvec4 target never appears in display_picture_names
+            display_picture_names = ["Color", "Position"]
+
+            def get_picture_size(self, name: str):
+                return [64, 64]
+
+            def get_picture_pixel(self, name: str, x: int, y: int):
+                if name == "Segmentation":
+                    return np.array([0, 4, 2, 1], dtype=np.uint32)
+                return np.array([0.5, 0.25, 2.0, 0.5], dtype=np.float32)
+
+            def get_camera_model_matrix(self):
+                return np.eye(4, dtype=np.float32)
+
+        entity = type("_E", (), {"per_scene_id": 4})()
+        scene = type("_S", (), {"id": 2, "entities": [entity]})()
+        picked = []
+        viewer = type(
+            "_V",
+            (),
+            {
+                "window": _Window(),
+                "scenes": [scene],
+                "begin_gpu_interaction": lambda _self, e, p: picked.append((e, tuple(p))) or True,
+                "select_entity": lambda _self, e: picked.append(e),
+            },
+        )()
+        ctrl = ControlWindow()
+        ctrl.viewer = viewer
+        self.assertTrue(ctrl._handle_gpu_pick(viewer, 10, 10))
+        self.assertEqual(picked, [(entity, (0.5, 0.25, 2.0)), entity])
+        self.assertEqual(ctrl._gpu_drag_depth, 0.5)
+
 
 class TestViewerPackSwitch(unittest.TestCase):
     """The Viewer render panel switches packs without a window through this helper.
@@ -772,6 +989,43 @@ class TestViewerPackSwitch(unittest.TestCase):
         batch["spp"] = 8
         rt = build_config_for_pack("default", batch)
         self.assertNotIn("spp", rt.properties)
+
+
+class TestRenderWindowProperties(unittest.TestCase):
+    """`RenderWindow.set_camera_property` checks names, types and ranges against the window's
+    pack.json before anything changes, as camera properties do. Opens a window, so it needs a
+    display (Xvfb on a headless host), like the Viewer tests."""
+
+    def test_window_properties_are_checked_before_they_reach_the_renderer(self) -> None:
+        from sapien.utils import Viewer
+
+        with sapien.Scene() as scene:
+            builder = scene.create_actor_builder()
+            builder.add_box_visual(half_size=[0.2, 0.2, 0.2])
+            builder.build_kinematic()
+            viewer = Viewer(resolutions=(64, 48))
+            try:
+                viewer.set_scene(scene)
+                window = viewer.window
+                # a Python int picks the int overload; pack.json declares exposure a float, so
+                # it arrives as one. It used to reach the renderer as an int, whose next pipeline
+                # build failed on every frame with a specialization constant type mismatch.
+                window.set_camera_property("exposure", 2)
+                self.assertEqual(window.get_camera_property_float("exposure"), 2.0)
+                self.assertEqual(window.render_config["exposure"], 2.0)
+                viewer.render()
+
+                # an unknown name (it used to become a new specialization constant) or a value
+                # out of range changes nothing
+                with self.assertRaisesRegex(RuntimeError, 'no parameter "exposur"'):
+                    window.set_camera_property("exposur", 1.0)
+                self.assertNotIn("exposur", window.render_config.properties)
+                with self.assertRaisesRegex(RuntimeError, "toneMapper.*maximum"):
+                    window.set_camera_property("toneMapper", 9)
+                self.assertEqual(window.get_camera_property_int("toneMapper"), 2)
+                viewer.render()
+            finally:
+                viewer.close()
 
 
 class TestRayTracingDefaults(unittest.TestCase):

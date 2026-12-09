@@ -17,6 +17,7 @@ struct CudaLib {
   decltype(::cuCtxPushCurrent) *cuCtxPushCurrent{};
   decltype(::cuCtxPopCurrent) *cuCtxPopCurrent{};
   CUresult (*cuStreamGetCtx)(CUstream, CUcontext *){};
+  decltype(::cuPointerGetAttribute) *cuPointerGetAttribute{};
   decltype(::cuEventCreate) *cuEventCreate{};
   decltype(::cuEventDestroy) *cuEventDestroy{};
   decltype(::cuEventRecord) *cuEventRecord{};

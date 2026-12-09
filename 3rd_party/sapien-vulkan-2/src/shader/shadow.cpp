@@ -17,8 +17,25 @@ void ShadowPassParser::reflectSPV() {
     throw std::runtime_error("[vert]" + std::string(err.what()));
   }
 
+  // The fragment stage is optional: without one the pass is the classic vertex-only shadow pass.
+  // With one, it merges its sets with the vertex stage's so the same per-draw data (instance and
+  // material offsets, textures[]) is visible to both.
+  std::vector<DescriptorSetDescription> fragDesc;
+  if (!mFragSPVCode.empty()) {
+    spirv_cross::Compiler fragComp(mFragSPVCode);
+    try {
+      for (uint32_t i = 0; i < 4; ++i) {
+        fragDesc.push_back(getDescriptorSetDescription(fragComp, i));
+      }
+    } catch (std::runtime_error const &err) {
+      throw std::runtime_error("[frag]" + std::string(err.what()));
+    }
+  }
+
   for (uint32_t i = 0, stop = false; i < 4; ++i) {
-    if (vertDesc[i].type == UniformBindingType::eNone) {
+    bool hasVert = vertDesc[i].type != UniformBindingType::eNone;
+    bool hasFrag = !fragDesc.empty() && fragDesc[i].type != UniformBindingType::eNone;
+    if (!hasVert && !hasFrag) {
       stop = true;
       continue;
     }
@@ -26,7 +43,13 @@ void ShadowPassParser::reflectSPV() {
       throw std::runtime_error("shadow: descriptor sets should use "
                                "consecutive integers starting from 0");
     }
-    mDescriptorSetDescriptions.push_back(vertDesc[i]);
+    if (!hasVert) {
+      mDescriptorSetDescriptions.push_back(fragDesc[i]);
+    } else if (!hasFrag) {
+      mDescriptorSetDescriptions.push_back(vertDesc[i]);
+    } else {
+      mDescriptorSetDescriptions.push_back(vertDesc[i].merge(fragDesc[i]));
+    }
   }
   validate();
 }
@@ -52,56 +75,28 @@ vk::UniqueRenderPass ShadowPassParser::createRenderPass(
         &colorTargetLayouts,
     std::pair<vk::ImageLayout, vk::ImageLayout> const &depthLayout,
     vk::SampleCountFlagBits sampleCount) const {
+  // The renderer keeps the shadow maps in DEPTH_STENCIL_ATTACHMENT_OPTIMAL from one barrier
+  // before every shadow pass of a submission to one after them
+  // (Renderer::RecordShadowMapBarrier), so this pass neither transitions its map nor depends on
+  // the passes around it: the passes of different maps and cascades overlap instead of each
+  // waiting for the previous one's depth writes. `depthLayout.first == eUndefined` selects a
+  // clear, anything else a load of what an earlier pass of the submission wrote.
   std::vector<vk::AttachmentDescription> attachmentDescriptions;
-
-  // Only Depth Attachment needed for Shadow Mapping
   attachmentDescriptions.push_back(vk::AttachmentDescription(
       vk::AttachmentDescriptionFlags(), depthFormat, sampleCount,
-      depthLayout.first == vk::ImageLayout::eUndefined
-          ? vk::AttachmentLoadOp::eClear
-          : vk::AttachmentLoadOp::eLoad,
+      depthLayout.first == vk::ImageLayout::eUndefined ? vk::AttachmentLoadOp::eClear
+                                                       : vk::AttachmentLoadOp::eLoad,
       vk::AttachmentStoreOp::eStore, vk::AttachmentLoadOp::eDontCare,
-      vk::AttachmentStoreOp::eDontCare,
-      depthLayout.first,    // Initial Layout
-      depthLayout.second)); // Final Layout
+      vk::AttachmentStoreOp::eDontCare, vk::ImageLayout::eDepthStencilAttachmentOptimal,
+      vk::ImageLayout::eDepthStencilAttachmentOptimal));
 
-  vk::AttachmentReference depthAttachment(
-      0, vk::ImageLayout::eDepthStencilAttachmentOptimal);
+  vk::AttachmentReference depthAttachment(0, vk::ImageLayout::eDepthStencilAttachmentOptimal);
 
-  vk::SubpassDescription subpassDescription(
-      {}, vk::PipelineBindPoint::eGraphics, 0, nullptr, 0, nullptr, nullptr,
-      &depthAttachment);
-
-  // ensure previous writes are done
-  // TODO: compute a better dependency
-  std::array<vk::SubpassDependency, 2> deps{
-      vk::SubpassDependency(
-          VK_SUBPASS_EXTERNAL, 0,
-          vk::PipelineStageFlagBits::eColorAttachmentOutput |
-              vk::PipelineStageFlagBits::eEarlyFragmentTests |
-              vk::PipelineStageFlagBits::eLateFragmentTests,
-          vk::PipelineStageFlagBits::eFragmentShader |
-              vk::PipelineStageFlagBits::eColorAttachmentOutput,
-          vk::AccessFlagBits::eColorAttachmentWrite |
-              vk::AccessFlagBits::eDepthStencilAttachmentWrite,
-          vk::AccessFlagBits::eShaderRead |
-              vk::AccessFlagBits::eColorAttachmentWrite),
-      vk::SubpassDependency(
-          0, VK_SUBPASS_EXTERNAL,
-          vk::PipelineStageFlagBits::eColorAttachmentOutput |
-              vk::PipelineStageFlagBits::eEarlyFragmentTests |
-              vk::PipelineStageFlagBits::eLateFragmentTests,
-          vk::PipelineStageFlagBits::eFragmentShader |
-              vk::PipelineStageFlagBits::eColorAttachmentOutput,
-          vk::AccessFlagBits::eColorAttachmentWrite |
-              vk::AccessFlagBits::eDepthStencilAttachmentWrite,
-          vk::AccessFlagBits::eShaderRead |
-              vk::AccessFlagBits::eColorAttachmentWrite),
-  };
+  vk::SubpassDescription subpassDescription({}, vk::PipelineBindPoint::eGraphics, 0, nullptr, 0,
+                                            nullptr, nullptr, &depthAttachment);
 
   return device.createRenderPassUnique(vk::RenderPassCreateInfo(
-      {}, attachmentDescriptions.size(), attachmentDescriptions.data(), 1,
-      &subpassDescription, 2, deps.data()));
+      {}, attachmentDescriptions.size(), attachmentDescriptions.data(), 1, &subpassDescription));
 }
 
 vk::UniquePipeline ShadowPassParser::createPipeline(
@@ -117,10 +112,18 @@ vk::UniquePipeline ShadowPassParser::createPipeline(
   auto vsm = device.createShaderModuleUnique(
       {{}, mVertSPVCode.size() * sizeof(uint32_t), mVertSPVCode.data()});
 
-  std::array<vk::PipelineShaderStageCreateInfo, 1>
-      pipelineShaderStageCreateInfos{vk::PipelineShaderStageCreateInfo(
-          vk::PipelineShaderStageCreateFlags(),
-          vk::ShaderStageFlagBits::eVertex, vsm.get(), "main", nullptr)};
+  std::vector<vk::PipelineShaderStageCreateInfo> pipelineShaderStageCreateInfos{
+      vk::PipelineShaderStageCreateInfo(vk::PipelineShaderStageCreateFlags(),
+                                        vk::ShaderStageFlagBits::eVertex, vsm.get(), "main",
+                                        nullptr)};
+  vk::UniqueShaderModule fsm;
+  if (!mFragSPVCode.empty()) {
+    fsm = device.createShaderModuleUnique(
+        {{}, mFragSPVCode.size() * sizeof(uint32_t), mFragSPVCode.data()});
+    pipelineShaderStageCreateInfos.emplace_back(vk::PipelineShaderStageCreateFlags(),
+                                                vk::ShaderStageFlagBits::eFragment, fsm.get(),
+                                                "main", nullptr);
+  }
 
   // vertex input
   auto vertexInputBindingDescriptions =

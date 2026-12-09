@@ -8,35 +8,35 @@
 
 layout(location = 0) rayPayloadEXT Ray ray;
 
-layout(set = 0, binding = 0, rgba32f) uniform image2D outHdrColor;
-layout(set = 0, binding = 1, rgba32f) uniform image2D outAlbedo;
-layout(set = 0, binding = 2, rgba32f) uniform image2D outNormal;
-layout(set = 0, binding = 3, rgba32ui) uniform uimage2D outSegmentation;
-layout(set = 0, binding = 4, rgba32f) uniform image2D outRadiance;
-layout(set = 0, binding = 5, rgba32f) uniform image2D outPosition;
+#include "outputs.glsl"
 
 layout(set = 1, binding = 0) uniform accelerationStructureEXT tlas;
 
-layout(set = 2, binding = 0) uniform CameraBuffer {
-  mat4 viewMatrix;
-  mat4 projectionMatrix;
-  mat4 viewMatrixInverse;
-  mat4 projectionMatrixInverse;
-  mat4 prevViewMatrix;
-  mat4 prevViewMatrixInverse;
-  float width;
-  float height;
-} cameraBuffer;
-
 #include "push_constant.glsl"
 
+// The first sample of a path that ended before reaching a visible surface, inside a medium or
+// a stack of uncovered pass-throughs, reports the sky behind them, so the geometric AOVs are
+// never left from an older frame. (The closest-hit and miss shaders write them otherwise.)
+void recordSkyAovs(int sampleIndex) {
+  if (sampleIndex == 0) {
+    writeGeometricAovs(false, vec3(0.0), ray.direction, vec3(0.0), vec3(0.0), uvec4(0),
+                       vec3(0.0));
+  }
+}
+
 void main() {
+  ivec2 px = ivec2(gl_LaunchIDEXT.xy);
   vec2 invScreen = vec2(2.0) / gl_LaunchSizeEXT.xy;
   vec2 pixel = gl_LaunchIDEXT.xy * invScreen - 1.0;
   uint seed = tea(gl_LaunchIDEXT.y * gl_LaunchSizeEXT.x + gl_LaunchIDEXT.x,
                   0x9e3779b9u + uint(frameSeed));
 
   vec3 radiance = vec3(0.0);
+  vec3 emissionSum = vec3(0.0);
+  vec3 diffuseDirectSum = vec3(0.0);
+  vec3 specularDirectSum = vec3(0.0);
+  vec3 diffuseIndirectSum = vec3(0.0);
+  vec3 specularIndirectSum = vec3(0.0);
   float alpha = 0.0;
   float tMin = 0.001f;
   float tMax = 10000.0f;
@@ -55,77 +55,190 @@ void main() {
     vec4 csNear = cameraBuffer.projectionMatrixInverse * vec4(d, 0.0, 1.0);
     csNear.xyz /= csNear.w;
     vec3 csDir = csFar.xyz - csNear.xyz;
-    vec3 csFocusPoint = csNear.xyz + ((focusPlane + csNear.z) / -csDir.z) * csDir.xyz;
-    vec3 csFocusOrigin = csNear.xyz + vec3(ax, ay, 0.0);
-    vec3 csFocusDir = csFocusPoint - csFocusOrigin;
-    if (csFocusDir.z != 0) csFocusDir /= -csFocusDir.z;
+    vec3 csFocusOrigin = csNear.xyz;
+    vec3 csFocusDir = csDir;
+    if (aperture > 0.0) {
+      float focusT = (focusPlane + csNear.z) / max(-csDir.z, 1e-6);
+      if (abs(focusT) > 1e-6) {
+        vec3 csFocusPoint = csNear.xyz + focusT * csDir;
+        csFocusOrigin = csNear.xyz + vec3(ax, ay, 0.0);
+        csFocusDir = csFocusPoint - csFocusOrigin;
+        if (csFocusDir.z != 0.0) csFocusDir /= -csFocusDir.z;
+      }
+    }
     vec4 origin = cameraBuffer.viewMatrixInverse * vec4(csFocusOrigin, 1.0);
     vec4 direction = cameraBuffer.viewMatrixInverse * vec4(csFocusDir, 0.0);
 
     ray.origin = origin.xyz;
     ray.direction = normalize(direction.xyz);
-    ray.albedo = vec3(0.0);
-    ray.normal = vec3(0.0);
-    ray.radiance = vec3(0.0);
+    ray.emission = vec3(0.0);
+    ray.directDiffuse = vec3(0.0);
+    ray.directSpecular = vec3(0.0);
     ray.alpha = 1.0;
     ray.attenuation = vec3(1.0);
-    ray.segmentation = uvec4(0);
-    ray.depth = 0;
-    ray.isShadow = 0;
-    ray.transmittance = vec3(1.0);
+    ray.diffuseAttenuation = vec3(0.0);
     ray.bsdfPdf = -1.0; // a camera ray: light it finds is never light-sampled
     ray.envLightPdf = 0.0;
     ray.scatterOrigin = origin.xyz;
 
+    // Weight of the ray being traced and the part of it that reached the previous vertex
+    // through a diffuse lobe (the rest went through specular, coat, fuzz or transmission).
     vec3 attenuation = vec3(1.0);
-    for (ray.depth = 0; ray.depth <= maxDepth; ++ray.depth) {
-      bool first = ray.depth == 0;
-      traceRayEXT(tlas, gl_RayFlagsNoneEXT, 0xff, 0, 0, 0,
-                  ray.origin, tMin, ray.direction, tMax, 0);
-
-      vec3 contribution = ray.radiance * attenuation;
-      // Indirect-clamp: contributions after the first bounce are clamped by luminance to
-      // suppress fireflies. 0 disables it.
-      if (!first && clampIndirect > 0.0) {
-        float peak = max(contribution.x, max(contribution.y, contribution.z));
-        if (peak > clampIndirect) contribution *= clampIndirect / peak;
+    vec3 attDiffuse = vec3(0.0);
+    vec3 attSpecular = vec3(0.0);
+    // Scattering events on this path before the vertex being traced. A pass-through of the
+    // uncovered part of a surface neither scatters nor advances the count, so the ray keeps the
+    // AOV class of the vertex it left.
+    int scatters = 0;
+    // maxDepth limits scattering, not transparent coverage pass-throughs. Keep a separate
+    // finite guard for an invalid path that never scatters (e.g. a very long stack of sheets).
+    int passThroughCount = 0;
+    const int maxPassThroughCount = 1024;
+    bool geomRecorded = false;
+    for (;;) {
+      const bool depthExceeded = scatters > maxDepth || passThroughCount > maxPassThroughCount;
+      if (depthExceeded) {
+        if (!geomRecorded) {
+          recordSkyAovs(i);
+          geomRecorded = true;
+        }
+        break;
       }
-      radiance += contribution;
-      attenuation *= ray.attenuation;
+      // the first sample's ray toward its visible surface: the shader that finds it writes the
+      // geometric AOVs
+      ray.recordAovs = (i == 0 && !geomRecorded) ? 1u : 0u;
+      ray.scattered = 0;
+      traceRayEXT(tlas, gl_RayFlagsNoneEXT, 0x01, 0, 0, 0,
+                  ray.origin, tMin, ray.direction, tMax, 0);
+      // the closest hit shaders only clear alpha on a miss, so alpha > 0 is a hit and a hit that
+      // did not scatter is the ray going straight through the uncovered part of a surface
+      bool hit = ray.alpha > 0.0;
+      bool passThrough = hit && ray.scattered == 0;
 
-      if (first) {
-        alpha += ray.alpha;
-        imageStore(outNormal, ivec2(gl_LaunchIDEXT.xy), vec4(mat3(cameraBuffer.viewMatrix) * ray.normal, 1.0));
-        imageStore(outAlbedo, ivec2(gl_LaunchIDEXT.xy), vec4(ray.albedo, 1.0));
-        imageStore(outSegmentation, ivec2(gl_LaunchIDEXT.xy), ray.segmentation);
-        vec4 position = cameraBuffer.viewMatrix * vec4(ray.origin, 1.0);
-        vec4 ndc = cameraBuffer.projectionMatrix * position;
-        imageStore(outPosition, ivec2(gl_LaunchIDEXT.xy), vec4(position.xyz, ndc.z / ndc.w));
+      vec3 vertexDirect = ray.directDiffuse + ray.directSpecular;
+      vec3 vertexTotal = ray.emission + vertexDirect;
+      // Indirect-clamp: only light after the first scattering vertex's direct lighting is
+      // clamped. At scatters == 1, ray.emission is BSDF-sampled direct lighting (C D L / C S L),
+      // so it stays unclamped like NEE direct light while vertexDirect is indirect and clamped.
+      float clampScale = 1.0;
+      if (scatters == 1 && clampIndirect > 0.0) {
+        vec3 indirectPart = vertexDirect * attenuation;
+        float peak = max(indirectPart.x, max(indirectPart.y, indirectPart.z));
+        if (peak > clampIndirect) clampScale = clampIndirect / peak;
+        radiance += ray.emission * attenuation + indirectPart * clampScale;
+      } else if (scatters > 1 && clampIndirect > 0.0) {
+        vec3 contribution = vertexTotal * attenuation;
+        float peak = max(contribution.x, max(contribution.y, contribution.z));
+        if (peak > clampIndirect) clampScale = clampIndirect / peak;
+        radiance += contribution * clampScale;
+      } else {
+        radiance += vertexTotal * attenuation;
+      }
+
+      if (passThrough) {
+        // the uncovered part only filters the ray: the light it carries keeps the class and the
+        // lobe split of the ray it lets through
+        attDiffuse *= ray.attenuation;
+        attSpecular *= ray.attenuation;
+      } else if (scatters == 0) {
+        // the camera ray's own vertex: it carries no lobe, so its light is direct light. The ray
+        // may have crossed the uncovered parts of surfaces on its way here.
+        emissionSum += ray.emission * attenuation;
+        diffuseDirectSum += ray.directDiffuse * attenuation;
+        specularDirectSum += ray.directSpecular * attenuation;
+        attDiffuse = attenuation * ray.diffuseAttenuation;
+        attSpecular = attenuation * (ray.attenuation - ray.diffuseAttenuation);
+      } else if (scatters == 1) {
+        // light found by the primary BSDF continuation ray is direct light (C D L / C S L), which
+        // matches light-sampled direct light across MIS / NEE / BSDF
+        diffuseDirectSum += ray.emission * attDiffuse;
+        specularDirectSum += ray.emission * attSpecular;
+        diffuseIndirectSum += (vertexDirect * attDiffuse) * clampScale;
+        specularIndirectSum += (vertexDirect * attSpecular) * clampScale;
+        attDiffuse *= ray.attenuation;
+        attSpecular *= ray.attenuation;
+      } else {
+        diffuseIndirectSum += (vertexTotal * attDiffuse) * clampScale;
+        specularIndirectSum += (vertexTotal * attSpecular) * clampScale;
+        attDiffuse *= ray.attenuation;
+        attSpecular *= ray.attenuation;
+      }
+      attenuation *= ray.attenuation;
+      scatters += ray.scattered;
+
+      if (!geomRecorded && !passThrough) {
+        // Wait past uncovered pass-through surfaces so alpha and geometric AOVs describe the
+        // first visible hit (or the sky behind a fully open cutout); the closest-hit or miss
+        // shader wrote the AOVs.
+        alpha += hit ? ray.alpha : 0.0;
+        geomRecorded = true;
+      }
+
+      if (passThrough) {
+        ++passThroughCount;
       }
 
       if (any(isnan(attenuation)) || any(isinf(attenuation)) ||
           max(max(attenuation.x, attenuation.y), attenuation.z) <= 1e-6) {
         attenuation = vec3(0.0);
+        // a path that ends before it reached a visible surface still reports the sky behind the
+        // last pass-through, so the geometric AOVs are never left from an older frame
+        if (!geomRecorded) {
+          // the path ends inside a medium or a stack of pass-throughs: the camera sees the sky
+          // behind them
+          recordSkyAovs(i);
+          geomRecorded = true;
+        }
         break;
       }
-      if (russianRoulette != 0 && ray.depth >= russianRouletteMinBounces) {
+      // Russian roulette never terminates a pass-through bounce: the ray has not reached a
+      // visible surface yet, so the geometric AOVs and alpha would lose this sample
+      if (russianRoulette != 0 && scatters >= russianRouletteMinBounces && !passThrough) {
         float continuationProbability =
             clamp(max(max(attenuation.x, attenuation.y), attenuation.z), 0.05, 0.95);
-        if (rnd(ray.seed) > continuationProbability) break;
+        if (rnd(ray.seed) > continuationProbability) {
+          if (!geomRecorded) {
+            recordSkyAovs(i);
+            geomRecorded = true;
+          }
+          break;
+        }
+        attDiffuse /= continuationProbability;
+        attSpecular /= continuationProbability;
         attenuation /= continuationProbability;
       }
     }
   }
-  radiance /= spp;
-  alpha /= spp;
+  float invSpp = 1.0 / float(spp);
+  radiance *= invSpp;
+  emissionSum *= invSpp;
+  diffuseDirectSum *= invSpp;
+  specularDirectSum *= invSpp;
+  diffuseIndirectSum *= invSpp;
+  specularIndirectSum *= invSpp;
+  alpha *= invSpp;
 
   if (frameCount > 0) {
-    vec4 oldColor = imageLoad(outRadiance, ivec2(gl_LaunchIDEXT.xy));
-    vec4 newColor = vec4(mix(oldColor, vec4(radiance, alpha), 1.0 / float(frameCount + 1)));
-    imageStore(outRadiance, ivec2(gl_LaunchIDEXT.xy), newColor);
-    imageStore(outHdrColor, ivec2(gl_LaunchIDEXT.xy), newColor);
+    float w = 1.0 / float(frameCount + 1);
+    vec4 newColor = mix(imageLoad(outRadiance, px), vec4(radiance, alpha), w);
+    imageStore(outRadiance, px, newColor);
+    imageStore(outHdrColor, px, newColor);
+    imageStore(outEmission, px, mix(imageLoad(outEmission, px), vec4(emissionSum, 1.0), w));
+    imageStore(outDiffuseDirect, px,
+               mix(imageLoad(outDiffuseDirect, px), vec4(diffuseDirectSum, 1.0), w));
+    imageStore(outSpecularDirect, px,
+               mix(imageLoad(outSpecularDirect, px), vec4(specularDirectSum, 1.0), w));
+    imageStore(outDiffuseIndirect, px,
+               mix(imageLoad(outDiffuseIndirect, px), vec4(diffuseIndirectSum, 1.0), w));
+    imageStore(outSpecularIndirect, px,
+               mix(imageLoad(outSpecularIndirect, px), vec4(specularIndirectSum, 1.0), w));
   } else {
-    imageStore(outRadiance, ivec2(gl_LaunchIDEXT.xy), vec4(radiance, alpha));
-    imageStore(outHdrColor, ivec2(gl_LaunchIDEXT.xy), vec4(radiance, alpha));
+    imageStore(outRadiance, px, vec4(radiance, alpha));
+    imageStore(outHdrColor, px, vec4(radiance, alpha));
+    imageStore(outEmission, px, vec4(emissionSum, 1.0));
+    imageStore(outDiffuseDirect, px, vec4(diffuseDirectSum, 1.0));
+    imageStore(outSpecularDirect, px, vec4(specularDirectSum, 1.0));
+    imageStore(outDiffuseIndirect, px, vec4(diffuseIndirectSum, 1.0));
+    imageStore(outSpecularIndirect, px, vec4(specularIndirectSum, 1.0));
   }
 }
