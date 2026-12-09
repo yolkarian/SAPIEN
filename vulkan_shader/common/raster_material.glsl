@@ -72,4 +72,21 @@ float sapienCoatF0(OpenPBR m) {
   return r * r;
 }
 
+// The G-buffer normal of a fragment at view-space `position`: `normal` (interpolated or normal
+// mapped) on the side of its triangle the camera sees, or with `shadeFlat` the triangle's plane
+// normal. The side comes from the plane, which the screen-space derivatives of `position` give,
+// against the interpolated vertex normal `vertexNormal`: a back face (two-sided materials,
+// mirrored instances) takes the other side's normal. A front face keeps its normal even where it
+// points away from the camera, as smoothed normals do near creases and silhouettes; flipping
+// those toward the camera shaded them from inside, black under light from above (the treads of
+// a smoothed staircase seen from above). Call it in uniform control flow (derivatives).
+vec3 sapienFacingNormal(vec3 normal, vec3 vertexNormal, vec3 position, bool shadeFlat) {
+  vec3 plane = cross(dFdx(position), dFdy(position));
+  plane = faceforward(plane, position, plane);
+  if (shadeFlat) {
+    return normalize(plane);
+  }
+  return dot(vertexNormal, plane) < 0.0 ? -normal : normal;
+}
+
 #endif

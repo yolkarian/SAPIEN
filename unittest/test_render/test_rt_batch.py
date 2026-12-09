@@ -441,6 +441,34 @@ class TestBatchLighting(unittest.TestCase):
         self.assertLess(float(centre(0.0).max()), 5.0)
         self.assertGreater(float(centre(1.0).min()), 30.0)
 
+    def test_pbr_ground_stays_lit_toward_the_horizon(self) -> None:
+        """A rough ground lit from straight above, seen from 0.5 m at 5 degrees below the
+        horizon: its diffuse base gets what the rough specular lobe does not reflect, nearly all
+        the light even at grazing, so the far ground is as bright as the near ground."""
+        scene = make_scene(ambient=0.0)
+        scene.add_ground(0.0, render_material=sapien.render.RenderMaterial(
+            base_color=[0.6, 0.6, 0.6, 1.0], roughness=0.9), render_half_size=[200, 200])
+        scene.add_directional_light([0.0, 0.0, -1.0], [3.0, 3.0, 3.0], shadow=False)
+        pitch = np.radians(5.0)
+        camera = scene.add_camera(
+            "camera", SIZE, SIZE, 1.0, 0.05, 500.0,
+            render_config=sapien.render.RenderConfig("rt_batch", preset="pbr"))
+        camera.entity.pose = sapien.Pose([0.0, 0.0, 0.5],
+                                         [np.cos(pitch / 2), 0.0, np.sin(pitch / 2), 0.0])
+        group, camera_group = render_group([camera], ["Color"])
+        try:
+            group.update_render()
+            camera_group.take_picture()
+            color = picture(camera_group, "Color")[0, ..., :3].astype(np.float32).mean(axis=-1)
+        finally:
+            group.close()
+            scene.close()
+        # the horizon is at row 27; rows 29 to 31 see the ground 2.5 to 4.5 degrees below it
+        far = float(color[29:32].mean())
+        near = float(color[-8:].mean())
+        self.assertGreater(near, 50.0)
+        self.assertGreater(far, 0.9 * near)
+
     def test_shadows_darken_the_ground_under_an_occluder(self) -> None:
         scene = make_scene(ambient=0.1)
         scene.add_ground(0.0)

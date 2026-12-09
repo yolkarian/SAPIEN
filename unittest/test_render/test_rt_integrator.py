@@ -124,6 +124,20 @@ class EnvironmentLighting(unittest.TestCase):
                 image = self.sphere(environment, white, config(mode, spp=16), frames=8)
                 self.assertAlmostEqual(float(image[disk(0.5)].mean()), 2.0, delta=0.03)
 
+    def test_a_rough_white_dielectric_keeps_its_grazing_rim(self) -> None:
+        """A white base under a rough specular lobe in a uniform environment: the base receives
+        what the lobe does not reflect, and near grazing microfacet shadowing keeps that far
+        above one minus the Fresnel factor, so the rim reflects the environment's radiance like
+        the centre does."""
+        environment = self.environment(np.full((32, 64, 3), 2.0, np.float32))
+        for roughness in (0.5, 0.9):
+            with self.subTest(roughness=roughness):
+                material = sapien.render.RenderMaterial(base_color=[1, 1, 1, 1],
+                                                        roughness=roughness)
+                image = self.sphere(environment, material, config("mis", spp=16), frames=8)
+                self.assertAlmostEqual(float(image[disk(0.4)].mean()), 2.0, delta=0.06)
+                self.assertAlmostEqual(float(image[annulus(0.58, 0.64)].mean()), 2.0, delta=0.08)
+
     def test_layers_redistribute_energy(self) -> None:
         """A white base under a clear coat and a white fuzz: albedo scaling keeps the layered
         reflectance at most the base's, losing only what the rough lobes' single scattering

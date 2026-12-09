@@ -1,5 +1,6 @@
-"""Regression tests for mirrored instances, two-sided shadow casting, alpha modes, the catcher's
-geometric AOVs, the CPU ray tracer's motion history, and the batched renderer's picture sizing."""
+"""Regression tests for mirrored instances, raster normals of front and back faces, two-sided
+shadow casting, alpha modes, the catcher's geometric AOVs, the CPU ray tracer's motion history,
+and the batched renderer's picture sizing."""
 
 import tempfile
 import unittest
@@ -161,6 +162,72 @@ class TestBatchedMirroredInstances(unittest.TestCase):
             mirrored = shade([-1.0, 1.0, 1.0])
         self.assertGreater(float(plain.max()), 0.05)
         np.testing.assert_allclose(mirrored, plain, rtol=0.1, atol=0.03)
+
+
+def tilted_patch(scene: sapien.Scene, x0: float, normal: list[float],
+                 two_sided: bool = False) -> sapien.Entity:
+    """A flat 1 m square at z = 0 from x = x0, wound to face +z, whose vertex normals are all
+    `normal`: a smoothed mesh's normals tilt like this next to a crease, as at a step's nosing."""
+    vertices = np.array([[x0, -0.5, 0], [x0 + 1, -0.5, 0], [x0 + 1, 0.5, 0], [x0, 0.5, 0]],
+                        np.float32)
+    normals = np.tile(np.asarray(normal, np.float32) / np.linalg.norm(normal), (4, 1))
+    material = sapien.render.RenderMaterial(base_color=[0.8, 0.8, 0.8, 1], roughness=1.0,
+                                            specular_weight=0.0)
+    material.two_sided = two_sided
+    body = sapien.render.RenderBodyComponent()
+    body.attach(sapien.render.RenderShapeTriangleMesh(
+        vertices, np.array([[0, 1, 2], [0, 2, 3]], np.uint32), normals,
+        np.zeros((4, 2), np.float32), material))
+    entity = sapien.Entity()
+    entity.add_component(body)
+    scene.add_entity(entity)
+    return entity
+
+
+class TestRasterFaceNormals(unittest.TestCase):
+    """The deferred raster pack shades a front face with its own normal even where the
+    interpolated normal points away from the camera, and a back face with the other side's."""
+
+    @staticmethod
+    def _brightness(light_direction: list[float], camera_pose: sapien.Pose,
+                    patches: list[tuple[float, list[float], bool]]) -> list[float]:
+        with sapien.Scene() as scene:
+            scene.set_ambient_light([0.0, 0.0, 0.0])
+            scene.add_directional_light(light_direction, [2.0, 2.0, 2.0], shadow=False)
+            entities = [tilted_patch(scene, *patch) for patch in patches]
+            config = sapien.render.RenderConfig("default")
+            config["ambientOcclusionStrength"] = 0.0
+            camera = scene.add_camera("camera", SIZE, SIZE, 0.9, 0.05, 50.0,
+                                      render_config=config)
+            camera.entity.pose = camera_pose
+            scene.update_render()
+            camera.take_picture()
+            color = camera.get_picture("Color")[..., :3].mean(axis=-1)
+            segmentation = camera.get_picture("Segmentation")[..., 1]
+            return [float(color[segmentation == entity.per_scene_id].mean())
+                    for entity in entities]
+
+    def test_normals_tilted_away_from_the_camera_stay_lit(self) -> None:
+        """Two patches lit from straight above, seen from above at a low angle: one's normals tilt
+        60 degrees toward the camera, the other's away from it. Lambert shading under light from
+        above is the same for both."""
+        pitch = np.arctan2(0.8, 3.3)  # from (-1.5, 0, 0.8) toward (1.8, 0, 0)
+        toward, away = self._brightness(
+            [0.0, 0.0, -1.0],
+            sapien.Pose([-1.5, 0.0, 0.8], [np.cos(pitch / 2), 0.0, np.sin(pitch / 2), 0.0]),
+            [(0.0, [-0.866, 0.0, 0.5], False), (1.2, [0.866, 0.0, 0.5], False)])
+        self.assertGreater(toward, 0.3)
+        self.assertAlmostEqual(away, toward, delta=0.02 * toward)
+
+    def test_a_back_face_takes_the_other_sides_normal(self) -> None:
+        """A two-sided patch seen from below is lit by light from below, not from above."""
+        pitch = -np.arctan2(0.8, 2.0)  # from (-1.5, 0, -0.8) toward (0.5, 0, 0)
+        pose = sapien.Pose([-1.5, 0.0, -0.8], [np.cos(pitch / 2), 0.0, np.sin(pitch / 2), 0.0])
+        patch = [(0.0, [0.0, 0.0, 1.0], True)]
+        (from_below,) = self._brightness([0.0, 0.0, 1.0], pose, patch)
+        (from_above,) = self._brightness([0.0, 0.0, -1.0], pose, patch)
+        self.assertGreater(from_below, 0.3)
+        self.assertLess(from_above, 0.05 * from_below)
 
 
 class TestOpenSheetShadows(unittest.TestCase):

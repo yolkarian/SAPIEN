@@ -199,7 +199,11 @@ light enters a body; a closed body adds no tint where the light leaves even when
 it is two-sided, and a thin-walled sheet tints on each face. `specular_weight` scales the
 normal-incidence reflectance of `ior`; the removed `specular` parameter s is
 `2*s` here at `ior=1.5` for dielectrics, while metals keep `specular_weight=1`
-(their reflectance is `base_color` scaled by `specular_weight`, at most 1).
+(their reflectance is `base_color` scaled by `specular_weight`, at most 1). A
+dielectric's diffuse base receives the light its specular lobe does not reflect, by
+the lobe's directional albedo (tabulated over view angle, roughness and IOR), so a
+rough surface keeps its brightness toward grazing and a ground plane does not
+darken toward the horizon.
 
 ```python
 glass = sapien.render.RenderMaterial(
