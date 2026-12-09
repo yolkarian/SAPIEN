@@ -168,6 +168,33 @@ class TestGpuScene(unittest.TestCase):
         np.testing.assert_allclose(color[SIZE // 2 + 10, SIZE // 2 + 10], [0.84, 0.32, 0], atol=0.05)
         np.testing.assert_allclose(color[SIZE // 2 - 10, SIZE // 2 - 10], [0.16, 0.32, 0.68], atol=0.05)
 
+    def test_custom_property_edit_after_group_gpu_init_reaches_shader(self) -> None:
+        if torch is None or not torch.cuda.is_available():
+            self.skipTest("grouped pictures require CUDA-enabled Torch")
+        config = self._custom_pack(
+            "struct CustomObjectData { float gain; };",
+            "outColor = vec4(customObjectData[instance.customDataIndex].gain, 0, 0, 1);",
+        )
+        scene, camera = _scene_with_camera(config)
+        body = _box(scene, 0.8, [1, 1, 1, 1])
+        body.set_property("gain", 0.25)
+        group = sapien.render.RenderSystemGroup([scene.render_system])
+        camera_group = group.create_camera_group([camera], ["Color"])
+        try:
+            group.gpu_init()
+            group.update_render()
+            camera_group.take_picture()
+            before = torch.from_dlpack(camera_group.get_picture_cuda("Color")).cpu().numpy()[0]
+            body.set_property("gain", 0.75)
+            group.update_render()
+            camera_group.take_picture()
+            after = torch.from_dlpack(camera_group.get_picture_cuda("Color")).cpu().numpy()[0]
+        finally:
+            group.close()
+            scene.close()
+        self.assertAlmostEqual(float(before[SIZE // 2, SIZE // 2, 0]), 0.25, delta=0.01)
+        self.assertAlmostEqual(float(after[SIZE // 2, SIZE // 2, 0]), 0.75, delta=0.01)
+
     @unittest.skipUnless(torch is not None and torch.cuda.is_available(),
                          "requires a CUDA device and CUDA-enabled Torch")
     def test_material_edit_after_gpu_init(self) -> None:
@@ -193,6 +220,246 @@ class TestGpuScene(unittest.TestCase):
         material.base_color = [0, 0, 1, 1]
         after = center()
         self.assertGreater(float(after[2]), float(after[0]))
+
+
+def _viewer_rt_config() -> sapien.render.RenderConfig:
+    config = sapien.render.RenderConfig("rt")
+    config["spp"] = 1
+    config["maxDepth"] = 1
+    config["russianRoulette"] = False
+    config.denoiser = "none"
+    return config
+
+
+def _open_viewer(test: unittest.TestCase, **kwargs):
+    """A Viewer, or a clean skip when the host cannot open a window (no display, no Xvfb).
+    Any other failure to create the window is a failure of the code under test."""
+    from sapien.utils import Viewer
+
+    try:
+        return Viewer(**kwargs)
+    except RuntimeError as error:
+        if "does not support display" not in str(error):
+            raise
+        test.skipTest(f"the Viewer needs a display or Xvfb: {error}")
+
+
+def _enable_physx_gpu() -> None:
+    if not sapien.physx.is_gpu_enabled():
+        sapien.physx.enable_gpu()
+
+
+class TestViewerGpuMotionHistory(unittest.TestCase):
+    """MotionVector of GPU-posed bodies must be measured from the previous rendered frame for both
+    Viewer pose transports, and must settle once the bodies stop moving.
+
+    The Viewer transports only exist through a real window: `staged` writes the TLAS instance rows
+    with a compute shader into a non-external buffer, and `direct` has CUDA overwrite an external
+    one. A windowed test is the only way to reach either.
+    """
+
+    SIZE = 64
+    # The box front face sits 2.6 m from the camera (3 m minus its 0.4 m half size).
+    FRONT_Z = 2.6
+
+    def _run_transport(self, transport: str) -> None:
+        if torch is None or not torch.cuda.is_available():
+            self.skipTest("the PhysX GPU Viewer transport requires CUDA-enabled Torch")
+        _enable_physx_gpu()
+        device = sapien.Device("cuda")
+        physx = sapien.physx.PhysxGpuSystem(device)
+        scene = sapien.Scene([physx, sapien.render.RenderSystem(device)])
+        scene.set_ambient_light([0.3, 0.3, 0.3])
+        builder = scene.create_actor_builder()
+        builder.add_box_collision(half_size=[0.4] * 3)
+        builder.add_box_visual(
+            half_size=[0.4] * 3,
+            material=sapien.render.RenderMaterial(base_color=[0.7, 0.3, 0.3, 1.0]),
+        )
+        actor = builder.build()
+        body = actor.find_component_by_type(sapien.physx.PhysxRigidDynamicComponent)
+        # No gravity, no contacts: only the Viewer transport moves the body.
+        body.disable_gravity = True
+        physx.gpu_init()
+
+        viewer = _open_viewer(self, resolutions=(self.SIZE, self.SIZE),
+                              render_config=_viewer_rt_config())
+        try:
+            viewer.configure_physx_gpu_rendering(physx, transport)
+            viewer.set_scene(scene)
+            viewer.set_camera_xyz(-3.0, 0.0, 0.0)
+            # a narrow fov so a 0.2 m move is many pixels on a 64 px image
+            viewer.window.set_camera_parameters(0.1, 1000.0, 0.5)
+            self.assertEqual(viewer.pose_transport, transport)
+
+            # The GPU pose is authoritative: teleport through the Viewer's PhysX GPU path and let
+            # the transport write the instance rows the ray tracer sees.
+            def place(y: float) -> None:
+                viewer.queue_gpu_rigid_dynamic_pose(
+                    body, sapien.Pose([0.0, y, 0.0]), zero_velocity=True)
+                viewer.apply_interactions()
+                physx.step()
+                viewer.update_render()
+                viewer.render()
+
+            def box_motion() -> np.ndarray:
+                motion = np.asarray(viewer.window.get_picture("MotionVector"))
+                segmentation = np.asarray(viewer.window.get_picture("Segmentation"))
+                box = segmentation[..., 1] > 0
+                self.assertGreater(int(box.sum()), 20)
+                return motion[box].mean(axis=0)
+
+            # Frame 0: nothing has moved since the first frame, so it reports no motion.
+            place(0.0)
+            np.testing.assert_allclose(box_motion(), 0.0, atol=1e-3)
+
+            # the projection's x scale times half the image width is the focal length in pixels;
+            # the window has pictures only once it rendered a frame
+            fx = (viewer.window.get_camera_projection_matrix()[0, 0]
+                  * np.asarray(viewer.window.get_picture("MotionVector")).shape[1] / 2)
+
+            # Frame 1: the box moves toward -y (the camera's right), so it appears at +x. It must
+            # report that one displacement, not the displacement since the first frame.
+            dy = -0.2
+            place(dy)
+            moved = box_motion()
+            np.testing.assert_allclose(moved[0], -dy * fx / self.FRONT_Z, rtol=0.4)
+
+            # Frame 2: the box holds still; the motion since frame 1 is zero. This is what the
+            # stale snapshot breaks: it would repeat the move of frame 1 or of the first frame.
+            place(dy)
+            np.testing.assert_allclose(box_motion(), 0.0, atol=1e-3)
+
+            # Frame 3: moving back is its own displacement, not a replay of frame 1.
+            place(0.0)
+            np.testing.assert_allclose(box_motion(), -moved, rtol=0.4, atol=1e-3)
+        finally:
+            viewer.close()
+            scene.close()
+
+    @unittest.skipUnless(torch is not None and torch.cuda.is_available(),
+                         "the PhysX GPU Viewer transport requires CUDA-enabled Torch")
+    def test_staged_transport_reports_motion_since_the_previous_frame(self) -> None:
+        self._run_transport("staged")
+
+    @unittest.skipUnless(torch is not None and torch.cuda.is_available(),
+                         "the PhysX GPU Viewer transport requires CUDA-enabled Torch")
+    def test_direct_transport_reports_motion_since_the_previous_frame(self) -> None:
+        self._run_transport("direct")
+
+
+class TestViewerPausedSettling(unittest.TestCase):
+    """A paused Viewer keeps rendering without update_render(). A helper node moved once must
+    report its motion on the paused frame that shows the move and settle to zero after it,
+    instead of never settling or replaying the motion on every paused frame."""
+
+    SIZE = 64
+    HALF = 0.1
+
+    def test_a_moved_helper_reports_its_motion_and_settles_in_a_paused_loop(self) -> None:
+        scene = sapien.Scene([sapien.physx.PhysxCpuSystem(), sapien.render.RenderSystem()])
+        scene.set_ambient_light([0.3, 0.3, 0.3])
+
+        viewer = _open_viewer(self, resolutions=(self.SIZE, self.SIZE),
+                              render_config=_viewer_rt_config())
+        try:
+            viewer.set_scene(scene)
+            viewer.set_camera_xyz(-3.0, 0.0, 0.0)
+            viewer.window.set_camera_parameters(0.1, 1000.0, 0.4)
+            # A helper of the Viewer's own render scene, the way the axes and gizmos live there.
+            # It is centred on the camera axis at depth 3 m and covers the middle of the image.
+            render_scene = viewer.render_scene
+            material = viewer.renderer_context.create_material(
+                [0, 0, 0, 1], [1, 1, 1, 1], 0.0, 1.0, 0.0)
+            model = viewer.renderer_context.create_model(
+                [viewer.renderer_context.create_box_mesh()], [material])
+            helper = render_scene.add_object(model)
+            helper.set_scale([self.HALF] * 3)
+            helper.set_position([0.0, 0.0, 0.0])
+
+            # settle the opening frames: the helper is created and posed after the scene started
+            for _ in range(2):
+                viewer.render()
+            np.testing.assert_allclose(self._helper_motion(viewer), 0.0, atol=1e-3)
+
+            # A move rendered without update_render(): the paused frame that shows it must report
+            # it, and the next paused frame, which shows the same pose, must not repeat it.
+            helper.set_position([0.0, 0.0, 0.1])
+            viewer.render()
+            motion = self._helper_motion(viewer)
+            viewer.render()
+            settled = self._helper_motion(viewer)
+        finally:
+            viewer.close()
+            scene.close()
+
+        # The helper moved up in the image; MotionVector is +y down, so its row decreases. Its
+        # front face sits 2.9 m away and the camera's fovy is 0.4 rad.
+        focal = self.SIZE / 2 / np.tan(0.4 / 2)
+        self.assertLess(float(motion[1]), -0.05 * focal / 2.9)
+        np.testing.assert_allclose(settled, 0.0, atol=1e-3)
+
+    def _helper_motion(self, viewer) -> np.ndarray:
+        """Mean MotionVector over the helper, the only thing of these frames that is not sky."""
+        motion = np.asarray(viewer.window.get_picture("MotionVector"))
+        depth = np.asarray(viewer.window.get_picture("Depth"))
+        helper = depth > 0
+        self.assertGreater(int(helper.sum()), 20, "the helper must be drawn")
+        return motion[helper].mean(axis=0)
+
+
+class TestViewerSteppingLoopMotion(unittest.TestCase):
+    """In a stepping loop, each update_render() runs the matrices' settling pass itself. A Viewer
+    frame drawn after another camera already pictured the same step must still report that
+    step's motion: the window settles only when nothing stepped the scene since its last frame,
+    since settling here would erase the motion of the frame it is about to draw."""
+
+    SIZE = 64
+    # The box front face sits 2.6 m from the camera (3 m minus its 0.4 m half size).
+    FRONT_Z = 2.6
+
+    def test_a_viewer_frame_after_a_camera_reports_the_step_motion(self) -> None:
+        scene = sapien.Scene([sapien.physx.PhysxCpuSystem(), sapien.render.RenderSystem()])
+        scene.set_ambient_light([0.3, 0.3, 0.3])
+        builder = scene.create_actor_builder()
+        builder.add_box_visual(half_size=[0.4] * 3)
+        box = builder.build_kinematic()
+        camera = scene.add_camera("camera", self.SIZE, self.SIZE, 0.5, 0.1, 100.0,
+                                  render_config=_viewer_rt_config())
+        camera.entity.pose = sapien.Pose([-3.0, 0.0, 0.0])
+
+        viewer = _open_viewer(self, resolutions=(self.SIZE, self.SIZE),
+                              render_config=_viewer_rt_config())
+        try:
+            viewer.set_scene(scene)
+            viewer.set_camera_xyz(-3.0, 0.0, 0.0)
+            viewer.window.set_camera_parameters(0.1, 1000.0, 0.5)
+            box_id = box.per_scene_id
+
+            def step(y: float) -> np.ndarray:
+                """One step of a training-style loop, then the Viewer's mean box motion."""
+                box.set_pose(sapien.Pose([0.0, y, 0.0]))
+                scene.update_render()
+                camera.take_picture()
+                camera.get_picture("MotionVector")
+                viewer.render()
+                motion = np.asarray(viewer.window.get_picture("MotionVector"))
+                segmentation = np.asarray(viewer.window.get_picture("Segmentation"))
+                mask = segmentation[..., 1] == box_id
+                self.assertGreater(int(mask.sum()), 20)
+                return motion[mask].mean(axis=0)
+
+            step(0.0)
+            np.testing.assert_allclose(step(0.0), 0.0, atol=1e-3)
+            # the box moves toward -y, the camera's right, so it appears at +x
+            dy = -0.2
+            moved = step(dy)
+            fx = (viewer.window.get_camera_projection_matrix()[0, 0] * self.SIZE / 2)
+            np.testing.assert_allclose(moved[0], -dy * fx / self.FRONT_Z, rtol=0.4)
+            np.testing.assert_allclose(step(dy), 0.0, atol=1e-3)
+        finally:
+            viewer.close()
+            scene.close()
 
 
 if __name__ == "__main__":

@@ -14,28 +14,9 @@ layout(set = 0, binding = 0) uniform CameraBuffer {
 #include "../common/scene.glsl"
 #undef SET_NUM
 
-struct PointLight {
-  vec4 position;
-  vec4 emission;
-};
-
-struct DirectionalLight {
-  vec4 direction;
-  vec4 emission;
-};
-
-struct SpotLight {
-  vec4 position;
-  vec4 direction;
-  vec4 emission;
-};
-
+// declared for the renderer, unused by this unlit pack
 layout(set = 2, binding = 0) uniform SceneBuffer {
   vec4 ambientLight;
-  DirectionalLight directionalLights[3];
-  SpotLight spotLights[10];
-  PointLight pointLights[10];
-  SpotLight texturedLights[1];
 } sceneBuffer;
 
 layout(location = 0) in vec4 inPosition;
@@ -49,9 +30,19 @@ layout(location = 2) out uvec4 outSegmentation;
 void main() {
   outPosition = inPosition;
   outSegmentation = inSeg;
-  if ((material.textureMask & 1) != 0) {
-    outColor = texture(textures[nonuniformEXT(material.baseColorTexture)], inUV);
-  } else {
-    outColor = material.baseColor;
+  outColor = material.baseColor;
+  float texelAlpha = 1.0;
+  if (material.baseColorTexture >= 0) {
+    vec4 texel = texture(textures[nonuniformEXT(material.baseColorTexture)],
+                         materialUV(material.textureTransforms[0], inUV));
+    outColor *= texel;
+    texelAlpha = texel.a;
   }
+  // this pack's only pass blends: alpha is the material's coverage (OPAQUE 1, MASK 0 or 1, BLEND
+  // its alpha), and a fragment that covers nothing must not write depth over what is behind it
+  float coverage = materialCoverage(material, texelAlpha);
+  if (coverage <= 0.0) {
+    discard;
+  }
+  outColor.a = coverage;
 }

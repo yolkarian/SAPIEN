@@ -719,11 +719,6 @@ void KeyframeEditorImpl::buildCurrentFrameIndicator(ImVec2 canvasSize, ImVec2 X,
   if (mCurrentKeyframe || mCurrentFrame == mDraggedTime) {
     color = TimelineTheme.keyframe;
   }
-  // auto it = std::find_if(mKeyframes.begin(), mKeyframes.end(),
-  //                        [&](auto &f) { return f->frame() == mCurrentFrame; });
-  // if (it != mKeyframes.end() || mCurrentFrame == mDraggedTime) {
-  //   color = TimelineTheme.keyframe;
-  // }
 
   auto drawList = ImGui::GetWindowDrawList();
   float x = B.x + mCurrentFrame * mZoom[0] + mPan[0];

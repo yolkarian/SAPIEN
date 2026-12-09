@@ -54,9 +54,14 @@ public:
   inline bool hasLinePass() const { return !mLinePasses.empty(); }
   inline bool hasPointPass() const { return !mPointPasses.empty(); }
 
+  inline uint32_t getMaxPointShadowCount() const { return mMaxPointShadowCount; }
+  inline uint32_t getMaxDirectionalShadowCount() const { return mMaxDirectionalShadowCount; }
+  inline uint32_t getMaxSpotShadowCount() const { return mMaxSpotShadowCount; }
+  inline uint32_t getMaxTexturedShadowCount() const { return mMaxTexturedShadowCount; }
+
 private:
   std::shared_ptr<ShaderConfig> generateShaderLayouts() const;
-  void updateMaxLightCount();
+  void validateShadowArrays();
 
   std::shared_ptr<ShadowPassParser> mShadowPass{};
   std::shared_ptr<PointShadowParser> mPointShadowPass{};
@@ -66,13 +71,9 @@ private:
   std::vector<std::shared_ptr<PointPassParser>> mPointPasses;
   std::vector<std::shared_ptr<LinePassParser>> mLinePasses;
 
-  uint32_t mMaxPointLightCount{};
   uint32_t mMaxPointShadowCount{};
-  uint32_t mMaxDirectionalLightCount{};
   uint32_t mMaxDirectionalShadowCount{};
-  uint32_t mMaxSpotLightCount{};
   uint32_t mMaxSpotShadowCount{};
-  uint32_t mMaxTexturedLightCount{};
   uint32_t mMaxTexturedShadowCount{};
 
   std::shared_ptr<ShaderConfig> mShaderInputLayouts;

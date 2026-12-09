@@ -1,5 +1,6 @@
 #include "svulkan2/renderer/renderer.h"
 #include "../common/logger.h"
+#include "svulkan2/common/format.h"
 #include "svulkan2/common/profiler.h"
 #include "svulkan2/core/command_pool.h"
 #include "svulkan2/resource/manager.h"
@@ -81,12 +82,6 @@ Renderer::Renderer(std::shared_ptr<core::Context> context, std::shared_ptr<Rende
                                                                   config->shaderDefines);
 
   mPostChain = std::make_unique<PostChain>(mContext, config->postPasses, config->shaderDefines);
-  if (mPostChain->getPropertyType("toneMapper") == CustomPropertyType::eInt) {
-    mPostChain->setProperty("toneMapper", 2);
-  }
-  if (mPostChain->getPropertyType("exposure") == CustomPropertyType::eFloat) {
-    mPostChain->setProperty("exposure", 1.f);
-  }
 
   // Make reflected shader defaults visible through the custom-property API.
   for (auto const &pass : mShaderPack->getNonShadowPasses()) {
@@ -115,10 +110,10 @@ Renderer::Renderer(std::shared_ptr<core::Context> context, std::shared_ptr<Rende
   }
 
   // Scene, camera, light (uniform buffer) and input-texture (sampler) sets all come from this
-  // pool, so it must hold both descriptor types.
+  // pool, so it must hold both descriptor types. A scene set holds 5 uniform buffers.
   vk::DescriptorPoolSize pool_sizes[] = {
       {vk::DescriptorType::eCombinedImageSampler, 256},
-      {vk::DescriptorType::eUniformBuffer, 256},
+      {vk::DescriptorType::eUniformBuffer, 512},
   };
   auto info = vk::DescriptorPoolCreateInfo(vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet,
                                            256, 2, pool_sizes);
@@ -142,8 +137,28 @@ void Renderer::setScene(std::shared_ptr<scene::Scene> scene) {
         "failed to set scene: the scene renders on a different device than the renderer");
   }
   mScene = std::move(scene);
+  mShadowMaps.reset();
   mRequiresRebuild = true;
   mRequiresRecord = true;
+}
+
+void Renderer::setRequestedTargets(std::vector<std::string> const &targets) {
+  std::set<std::string> next(targets.begin(), targets.end());
+  if (next == mConfig->requestedTargets) {
+    return;
+  }
+  // mConfig is part of the ShaderPackInstance cache key; clone before mutating.
+  mConfig = std::make_shared<RendererConfig>(*mConfig);
+  mConfig->requestedTargets = std::move(next);
+  mRequiresRebuild = true;
+  mRequiresRecord = true;
+}
+
+static uint32_t scaledExtent(uint32_t dim, float scale) {
+  if (scale == 1.f) {
+    return dim;
+  }
+  return std::max(1u, static_cast<uint32_t>(std::ceil(static_cast<float>(dim) * scale)));
 }
 
 void Renderer::prepareRenderTargets(uint32_t width, uint32_t height) {
@@ -151,13 +166,18 @@ void Renderer::prepareRenderTargets(uint32_t width, uint32_t height) {
     return;
   }
 
+  mRenderTargets.clear();
+  mMultisampledTargets.clear();
+
   auto renderTargetFormats = mShaderPackInstance->getRenderTargetFormats();
+  auto renderTargetScales = mShaderPackInstance->getRenderTargetScales();
 
   for (auto &[name, format] : renderTargetFormats) {
-    float scale = 1.f; // renderTargetScales[name];
+    float scale = renderTargetScales.contains(name) ? renderTargetScales.at(name) : 1.f;
+    uint32_t targetWidth = scaledExtent(width, scale);
+    uint32_t targetHeight = scaledExtent(height, scale);
     mRenderTargets[name] = std::make_shared<resource::SVRenderTarget>(
-        mContext, name, static_cast<uint32_t>(width * scale),
-        static_cast<uint32_t>(height * scale), format, vk::SampleCountFlagBits::e1,
+        mContext, name, targetWidth, targetHeight, format, vk::SampleCountFlagBits::e1,
         hasPostChain() && name == kRasterPostSource);
     mRenderTargets[name]->createDeviceResources();
   }
@@ -165,11 +185,11 @@ void Renderer::prepareRenderTargets(uint32_t width, uint32_t height) {
   // TODO: remove single sample depth target
   if (mConfig->msaa != vk::SampleCountFlagBits::e1) {
     for (auto &[name, format] : renderTargetFormats) {
-      float scale = 1.f;
-      mMultisampledTargets[name];
+      float scale = renderTargetScales.contains(name) ? renderTargetScales.at(name) : 1.f;
+      uint32_t targetWidth = scaledExtent(width, scale);
+      uint32_t targetHeight = scaledExtent(height, scale);
       mMultisampledTargets[name] = std::make_shared<resource::SVRenderTarget>(
-          mContext, name, static_cast<uint32_t>(width * scale),
-          static_cast<uint32_t>(height * scale), format, mConfig->msaa);
+          mContext, name, targetWidth, targetHeight, format, mConfig->msaa);
       mMultisampledTargets[name]->createDeviceResources();
     }
   }
@@ -201,195 +221,11 @@ void Renderer::prepareRenderTargets(uint32_t width, uint32_t height) {
 }
 
 void Renderer::prepareShadowRenderTargets() {
-  if (!mContext->isVulkanAvailable()) {
+  if (!mContext->isVulkanAvailable() || !mScene) {
     return;
   }
-
-  auto format = mConfig->depthFormat;
-
-  mDirectionalShadowWriteTargets.clear();
-  mPointShadowWriteTargets.clear();
-  mSpotShadowWriteTargets.clear();
-  mTexturedLightShadowWriteTargets.clear();
-
-  mDirectionalShadowReadTargets.clear();
-  mPointShadowReadTargets.clear();
-  mSpotShadowReadTargets.clear();
-  mTexturedLightShadowReadTargets.clear();
-
-  // TODO: this pool may not be necessary
-  auto pool = mContext->createCommandPool();
-  auto commandBuffer = pool->allocateCommandBuffer();
-
-  commandBuffer->begin(vk::CommandBufferBeginInfo(vk::CommandBufferUsageFlagBits::eOneTimeSubmit));
-
-  vk::ComponentMapping componentMapping(vk::ComponentSwizzle::eR, vk::ComponentSwizzle::eG,
-                                        vk::ComponentSwizzle::eB, vk::ComponentSwizzle::eA);
-
-  // point light
-  {
-    for (uint32_t size : mPointLightShadowSizes) {
-      auto pointShadowImage = std::make_shared<core::Image>(
-          *mContext, vk::ImageType::e2D, vk::Extent3D{size, size, 1}, format,
-          vk::ImageUsageFlagBits::eDepthStencilAttachment | vk::ImageUsageFlagBits::eSampled,
-          VmaMemoryUsage::VMA_MEMORY_USAGE_GPU_ONLY, vk::SampleCountFlagBits::e1, 1, 6,
-          vk::ImageTiling::eOptimal, vk::ImageCreateFlagBits::eCubeCompatible);
-
-      // HACK: transition to shader read to stop validation from complaining
-      // dummy texture is not shader read
-      pointShadowImage->transitionLayout(
-          commandBuffer.get(), vk::ImageLayout::eUndefined,
-          vk::ImageLayout::eShaderReadOnlyOptimal, {}, vk::AccessFlagBits::eShaderRead,
-          vk::PipelineStageFlagBits::eBottomOfPipe, vk::PipelineStageFlagBits::eFragmentShader);
-
-      // read targets
-      vk::ImageViewCreateInfo viewInfo(
-          {}, pointShadowImage->getVulkanImage(), vk::ImageViewType::eCube, format,
-          componentMapping,
-          vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 6));
-      auto imageView = mContext->getDevice().createImageViewUnique(viewInfo);
-      auto sampler = mContext->createSampler(vk::SamplerCreateInfo(
-          {}, vk::Filter::eNearest, vk::Filter::eNearest, vk::SamplerMipmapMode::eNearest,
-          vk::SamplerAddressMode::eClampToBorder, vk::SamplerAddressMode::eClampToBorder,
-          vk::SamplerAddressMode::eClampToBorder, 0.f, false, 0.f, false, vk::CompareOp::eNever,
-          0.f, 0.f, vk::BorderColor::eFloatOpaqueWhite));
-      mPointShadowReadTargets.push_back(std::make_shared<resource::SVRenderTarget>(
-          mContext, "PointShadow", size, size, pointShadowImage, std::move(imageView), sampler));
-
-      // write targets
-      for (uint32_t faceIndex = 0; faceIndex < 6; ++faceIndex) {
-        vk::ImageViewCreateInfo viewInfo(
-            {}, pointShadowImage->getVulkanImage(), vk::ImageViewType::e2D, format,
-            componentMapping,
-            vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eDepth, 0, 1, faceIndex, 1));
-        auto imageView = mContext->getDevice().createImageViewUnique(viewInfo);
-        mPointShadowWriteTargets.push_back(std::make_shared<resource::SVRenderTarget>(
-            mContext, "PointShadow", size, size, pointShadowImage, std::move(imageView),
-            vk::Sampler{}));
-      }
-    }
-  }
-
-  // directional light
-  {
-    for (uint32_t size : mDirectionalLightShadowSizes) {
-      auto directionalShadowImage = std::make_shared<core::Image>(
-          *mContext, vk::ImageType::e2D, vk::Extent3D{size, size, 1}, format,
-          vk::ImageUsageFlagBits::eDepthStencilAttachment | vk::ImageUsageFlagBits::eSampled,
-          VmaMemoryUsage::VMA_MEMORY_USAGE_GPU_ONLY, vk::SampleCountFlagBits::e1, 1, 1);
-
-      directionalShadowImage->transitionLayout(
-          commandBuffer.get(), vk::ImageLayout::eUndefined,
-          vk::ImageLayout::eShaderReadOnlyOptimal, {}, vk::AccessFlagBits::eShaderRead,
-          vk::PipelineStageFlagBits::eBottomOfPipe, vk::PipelineStageFlagBits::eFragmentShader);
-
-      {
-        vk::ImageViewCreateInfo viewInfo(
-            {}, directionalShadowImage->getVulkanImage(), vk::ImageViewType::e2D, format,
-            componentMapping,
-            vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1));
-        auto imageView = mContext->getDevice().createImageViewUnique(viewInfo);
-        auto sampler = mContext->createSampler(vk::SamplerCreateInfo(
-            {}, vk::Filter::eNearest, vk::Filter::eNearest, vk::SamplerMipmapMode::eNearest,
-            vk::SamplerAddressMode::eClampToBorder, vk::SamplerAddressMode::eClampToBorder,
-            vk::SamplerAddressMode::eClampToBorder, 0.f, false, 0.f, false, vk::CompareOp::eNever,
-            0.f, 0.f, vk::BorderColor::eFloatOpaqueWhite));
-        mDirectionalShadowReadTargets.push_back(std::make_shared<resource::SVRenderTarget>(
-            mContext, "DirectionalShadow", size, size, directionalShadowImage,
-            std::move(imageView), sampler));
-      }
-
-      {
-        vk::ImageViewCreateInfo viewInfo(
-            {}, directionalShadowImage->getVulkanImage(), vk::ImageViewType::e2D, format,
-            componentMapping,
-            vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1));
-        auto imageView = mContext->getDevice().createImageViewUnique(viewInfo);
-        mDirectionalShadowWriteTargets.push_back(std::make_shared<resource::SVRenderTarget>(
-            mContext, "DirectionalShadow", size, size, directionalShadowImage,
-            std::move(imageView), vk::Sampler{}));
-      }
-    }
-  }
-
-  // spot lights
-  {
-    for (uint32_t size : mSpotLightShadowSizes) {
-      auto shadowImage = std::make_shared<core::Image>(
-          *mContext, vk::ImageType::e2D, vk::Extent3D{size, size, 1}, format,
-          vk::ImageUsageFlagBits::eDepthStencilAttachment | vk::ImageUsageFlagBits::eSampled,
-          VmaMemoryUsage::VMA_MEMORY_USAGE_GPU_ONLY, vk::SampleCountFlagBits::e1, 1, 1);
-
-      shadowImage->transitionLayout(
-          commandBuffer.get(), vk::ImageLayout::eUndefined,
-          vk::ImageLayout::eShaderReadOnlyOptimal, {}, vk::AccessFlagBits::eShaderRead,
-          vk::PipelineStageFlagBits::eBottomOfPipe, vk::PipelineStageFlagBits::eFragmentShader);
-
-      {
-        vk::ImageViewCreateInfo viewInfo(
-            {}, shadowImage->getVulkanImage(), vk::ImageViewType::e2D, format, componentMapping,
-            vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1));
-        auto imageView = mContext->getDevice().createImageViewUnique(viewInfo);
-        auto sampler = mContext->createSampler(vk::SamplerCreateInfo(
-            {}, vk::Filter::eNearest, vk::Filter::eNearest, vk::SamplerMipmapMode::eNearest,
-            vk::SamplerAddressMode::eClampToBorder, vk::SamplerAddressMode::eClampToBorder,
-            vk::SamplerAddressMode::eClampToBorder, 0.f, false, 0.f, false, vk::CompareOp::eNever,
-            0.f, 0.f, vk::BorderColor::eFloatOpaqueWhite));
-        mSpotShadowReadTargets.push_back(std::make_shared<resource::SVRenderTarget>(
-            mContext, "SpotShadow", size, size, shadowImage, std::move(imageView), sampler));
-      }
-      {
-        vk::ImageViewCreateInfo viewInfo(
-            {}, shadowImage->getVulkanImage(), vk::ImageViewType::e2D, format, componentMapping,
-            vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1));
-        auto imageView = mContext->getDevice().createImageViewUnique(viewInfo);
-        mSpotShadowWriteTargets.push_back(std::make_shared<resource::SVRenderTarget>(
-            mContext, "SpotShadow", size, size, shadowImage, std::move(imageView), vk::Sampler{}));
-      }
-    }
-  }
-
-  // textured lights
-  {
-    for (uint32_t size : mTexturedLightShadowSizes) {
-      auto shadowImage = std::make_shared<core::Image>(
-          *mContext, vk::ImageType::e2D, vk::Extent3D{size, size, 1}, format,
-          vk::ImageUsageFlagBits::eDepthStencilAttachment | vk::ImageUsageFlagBits::eSampled,
-          VmaMemoryUsage::VMA_MEMORY_USAGE_GPU_ONLY, vk::SampleCountFlagBits::e1, 1, 1);
-
-      shadowImage->transitionLayout(
-          commandBuffer.get(), vk::ImageLayout::eUndefined,
-          vk::ImageLayout::eShaderReadOnlyOptimal, {}, vk::AccessFlagBits::eShaderRead,
-          vk::PipelineStageFlagBits::eBottomOfPipe, vk::PipelineStageFlagBits::eFragmentShader);
-
-      {
-        vk::ImageViewCreateInfo viewInfo(
-            {}, shadowImage->getVulkanImage(), vk::ImageViewType::e2D, format, componentMapping,
-            vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1));
-        auto imageView = mContext->getDevice().createImageViewUnique(viewInfo);
-        auto sampler = mContext->createSampler(vk::SamplerCreateInfo(
-            {}, vk::Filter::eNearest, vk::Filter::eNearest, vk::SamplerMipmapMode::eNearest,
-            vk::SamplerAddressMode::eClampToBorder, vk::SamplerAddressMode::eClampToBorder,
-            vk::SamplerAddressMode::eClampToBorder, 0.f, false, 0.f, false, vk::CompareOp::eNever,
-            0.f, 0.f, vk::BorderColor::eFloatOpaqueWhite));
-        mTexturedLightShadowReadTargets.push_back(std::make_shared<resource::SVRenderTarget>(
-            mContext, "TexturedLightShadow", size, size, shadowImage, std::move(imageView),
-            sampler));
-      }
-      {
-        vk::ImageViewCreateInfo viewInfo(
-            {}, shadowImage->getVulkanImage(), vk::ImageViewType::e2D, format, componentMapping,
-            vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1));
-        auto imageView = mContext->getDevice().createImageViewUnique(viewInfo);
-        mTexturedLightShadowWriteTargets.push_back(std::make_shared<resource::SVRenderTarget>(
-            mContext, "TexturedLightShadow", size, size, shadowImage, std::move(imageView),
-            vk::Sampler{}));
-      }
-    }
-  }
-
-  commandBuffer->end();
-  mContext->getQueue().submitAndWait(commandBuffer.get());
+  auto lightBufferLayout = mShaderPack->getShaderInputLayouts()->lightBufferLayout;
+  mShadowMaps = mScene->getOrCreateRasterShadowMaps(mConfig->depthFormat, lightBufferLayout->size);
 }
 
 void Renderer::preparePipelines() {
@@ -400,12 +236,13 @@ void Renderer::preparePipelines() {
   shader::ShaderPackInstanceDesc desc;
   desc.config = mConfig;
   desc.specializationConstants = mSpecializationConstants;
-  mShaderPackInstance =
+  auto instance =
       resource::SVResourceManager::Get()->CreateShaderPackInstance(mContext, desc);
-  mShaderPackInstance->loadAsync().wait();
-  if (mShaderPackInstance->getShaderPack() != mShaderPack) {
+  instance->loadAsync().get();
+  if (instance->getShaderPack() != mShaderPack) {
     throw std::runtime_error("renderer corrupted! impossible error in shader pack.");
   }
+  mShaderPackInstance = std::move(instance);
 }
 
 void Renderer::prepareFramebuffers(uint32_t width, uint32_t height) {
@@ -417,18 +254,28 @@ void Renderer::prepareFramebuffers(uint32_t width, uint32_t height) {
   auto passes = mShaderPack->getNonShadowPasses();
 
   for (uint32_t i = 0; i < passes.size(); ++i) {
-    float scale = 1.0f; // TODO support scale
+    if (!mShaderPackInstance->isPassActive(i)) {
+      mFramebuffers.push_back({});
+      continue;
+    }
+    float scale = passes[i]->getResolutionScale();
+    uint32_t fbWidth = scaledExtent(width, scale);
+    uint32_t fbHeight = scaledExtent(height, scale);
     auto names = passes[i]->getColorRenderTargetNames();
     std::vector<vk::ImageView> attachments;
 
-    // color attachments and resolve attachments
+    // color attachments and resolve attachments (matching active outputs in createRenderPass)
     if (mConfig->msaa != vk::SampleCountFlagBits::e1) {
-      for (auto &name : names) {
-        attachments.push_back(mMultisampledTargets.at(name)->getImageView());
+      for (uint32_t outIdx = 0; outIdx < names.size(); ++outIdx) {
+        if (mShaderPackInstance->isColorOutputActive(i, outIdx)) {
+          attachments.push_back(mMultisampledTargets.at(names[outIdx])->getImageView());
+        }
       }
     }
-    for (auto &name : names) {
-      attachments.push_back(mRenderTargets.at(name)->getImageView());
+    for (uint32_t outIdx = 0; outIdx < names.size(); ++outIdx) {
+      if (mShaderPackInstance->isColorOutputActive(i, outIdx)) {
+        attachments.push_back(mRenderTargets.at(names[outIdx])->getImageView());
+      }
     }
 
     auto depthName = mShaderPackInstance->getDepthRenderTargetName(*passes[i]);
@@ -443,53 +290,24 @@ void Renderer::prepareFramebuffers(uint32_t width, uint32_t height) {
 
     vk::FramebufferCreateInfo info(
         {}, mShaderPackInstance->getNonShadowPassResources().at(i).renderPass.get(),
-        attachments.size(), attachments.data(), static_cast<uint32_t>(scale * width),
-        static_cast<uint32_t>(scale * height), 1);
+        attachments.size(), attachments.data(), fbWidth, fbHeight, 1);
     mFramebuffers.push_back(mContext->getDevice().createFramebufferUnique(info));
   }
 }
 
 void Renderer::prepareShadowFramebuffers() {
-  if (!mContext->isVulkanAvailable()) {
+  if (!mContext->isVulkanAvailable() || !mShadowMaps) {
     return;
   }
   mShadowFramebuffers.clear();
-  mShadowSizes.clear();
-  std::vector<std::shared_ptr<resource::SVRenderTarget>> targets;
-  targets.insert(targets.end(), mDirectionalShadowWriteTargets.begin(),
-                 mDirectionalShadowWriteTargets.begin() + mDirectionalLightShadowSizes.size());
-  for (uint32_t i = 0; i < mDirectionalLightShadowSizes.size(); ++i) {
-    mShadowSizes.push_back(mDirectionalLightShadowSizes[i]);
-  }
-
-  targets.insert(targets.end(), mPointShadowWriteTargets.begin(),
-                 mPointShadowWriteTargets.begin() + mPointLightShadowSizes.size() * 6);
-  for (uint32_t i = 0; i < mPointLightShadowSizes.size(); ++i) {
-    for (uint32_t j = 0; j < 6; ++j) {
-      mShadowSizes.push_back(mPointLightShadowSizes[i]);
-    }
-  }
-
-  targets.insert(targets.end(), mSpotShadowWriteTargets.begin(),
-                 mSpotShadowWriteTargets.begin() + mSpotLightShadowSizes.size());
-  for (uint32_t i = 0; i < mSpotLightShadowSizes.size(); ++i) {
-    mShadowSizes.push_back(mSpotLightShadowSizes[i]);
-  }
-
-  targets.insert(targets.end(), mTexturedLightShadowWriteTargets.begin(),
-                 mTexturedLightShadowWriteTargets.begin() + mTexturedLightShadowSizes.size());
-  for (uint32_t i = 0; i < mTexturedLightShadowSizes.size(); ++i) {
-    mShadowSizes.push_back(mTexturedLightShadowSizes[i]);
-  }
-
-  for (auto &target : targets) {
+  for (auto const &target : mShadowMaps->allWriteTargets) {
     vk::ImageView view = target->getImageView();
     vk::FramebufferCreateInfo info({},
                                    mShaderPackInstance->getShadowPassResources().renderPass.get(),
                                    1, &view, target->getWidth(), target->getHeight(), 1);
     mShadowFramebuffers.push_back(mContext->getDevice().createFramebufferUnique(info));
   }
-  assert(mShadowSizes.size() == mShadowFramebuffers.size());
+  assert(mShadowMaps->allShadowSizes.size() == mShadowFramebuffers.size());
 }
 
 void Renderer::resize(int width, int height) {
@@ -524,30 +342,25 @@ void Renderer::recordUpload() {
   mUploadCommandBuffer->end();
 }
 
-void Renderer::recordShadows() {
-  if (!mContext->isVulkanAvailable()) {
+void Renderer::recordShadowsInto(vk::CommandBuffer cb) {
+  if (!mContext->isVulkanAvailable() || !mShaderPackInstance ||
+      !mShaderPackInstance->needsShadowPass()) {
     return;
   }
 
-  mShadowCommandBuffer.reset();
-  mShadowCommandPool = mContext->createCommandPool();
-  mShadowCommandBuffer = mShadowCommandPool->allocateCommandBuffer();
-
-  mShadowCommandBuffer->begin(vk::CommandBufferBeginInfo({}, {}));
+  uint32_t const shadowViewCount =
+      mShadowMaps ? static_cast<uint32_t>(mShadowMaps->allWriteTargets.size()) : 0u;
 
   // render shadow passes
-  if (mShaderPack->getShadowPass()) {
+  if (mShaderPack->getShadowPass() && shadowViewCount > 0) {
     auto objects = mScene->getObjects();
     auto shadowPass = mShaderPack->getShadowPass();
 
     std::vector<vk::ClearValue> clearValues;
     clearValues.push_back(vk::ClearDepthStencilValue(1.0f, 0));
 
-    for (uint32_t shadowIdx = 0;
-         shadowIdx < mDirectionalLightShadowSizes.size() + 6 * mPointLightShadowSizes.size() +
-                         mSpotLightShadowSizes.size() + mTexturedLightShadowSizes.size();
-         ++shadowIdx) {
-      uint32_t size = mShadowSizes[shadowIdx];
+    for (uint32_t shadowIdx = 0; shadowIdx < shadowViewCount; ++shadowIdx) {
+      uint32_t size = mShadowMaps->allShadowSizes[shadowIdx];
 
       vk::Viewport viewport{0.f, 0.f, static_cast<float>(size), static_cast<float>(size),
                             0.f, 1.f};
@@ -559,13 +372,12 @@ void Renderer::recordShadows() {
           mShadowFramebuffers[shadowIdx].get(),
           vk::Rect2D({0, 0}, {static_cast<uint32_t>(size), static_cast<uint32_t>(size)}),
           static_cast<uint32_t>(clearValues.size()), clearValues.data()};
-      mShadowCommandBuffer->beginRenderPass(renderPassBeginInfo, vk::SubpassContents::eInline);
-      mShadowCommandBuffer->bindPipeline(
-          vk::PipelineBindPoint::eGraphics,
-          mShaderPackInstance->getShadowPassResources().pipeline.get());
+      cb.beginRenderPass(renderPassBeginInfo, vk::SubpassContents::eInline);
+      cb.bindPipeline(vk::PipelineBindPoint::eGraphics,
+                      mShaderPackInstance->getShadowPassResources().pipeline.get());
 
-      mShadowCommandBuffer->setViewport(0, viewport);
-      mShadowCommandBuffer->setScissor(0, scissor);
+      cb.setViewport(0, viewport);
+      cb.setScissor(0, scissor);
 
       auto layout = mShaderPackInstance->getShadowPassResources().layout.get();
       auto types = shadowPass->getUniformBindingTypes();
@@ -576,8 +388,8 @@ void Renderer::recordShadows() {
           sceneSet = setIdx; // bound per draw
           break;
         case shader::UniformBindingType::eLight:
-          mShadowCommandBuffer->bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout,
-                                                   setIdx, mLightSets[shadowIdx].get(), nullptr);
+          cb.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout, setIdx,
+                                mLightSets[shadowIdx].get(), nullptr);
           break;
         default:
           throw std::runtime_error("shadow pass may only use the GPU scene and light buffer");
@@ -591,30 +403,36 @@ void Renderer::recordShadows() {
         auto const &shapes = objects[objIdx]->getModel()->getShapes();
         for (uint32_t shapeIdx = 0; shapeIdx < shapes.size(); ++shapeIdx) {
           auto const &shape = shapes[shapeIdx];
-          bindSceneSet(mShadowCommandBuffer.get(), layout, sceneSet,
-                       mObjectInstances[objIdx] + shapeIdx);
-          mShadowCommandBuffer->bindVertexBuffers(
-              0, shape->mesh->getVertexBuffer(*mContext).getVulkanBuffer(), vk::DeviceSize(0));
-          mShadowCommandBuffer->bindIndexBuffer(
-              shape->mesh->getIndexBuffer(*mContext).getVulkanBuffer(), 0, vk::IndexType::eUint32);
-          mShadowCommandBuffer->drawIndexed(shape->mesh->getTriangleCount() * 3, 1, 0, 0, 0);
+          bindSceneSet(cb, layout, sceneSet, mObjectInstances[objIdx] + shapeIdx);
+          cb.bindVertexBuffers(0, shape->mesh->getVertexBuffer(*mContext).getVulkanBuffer(),
+                               vk::DeviceSize(0));
+          cb.bindIndexBuffer(shape->mesh->getIndexBuffer(*mContext).getVulkanBuffer(), 0,
+                             vk::IndexType::eUint32);
+          cb.drawIndexed(shape->mesh->getTriangleCount() * 3, 1, 0, 0, 0);
         }
       }
-      mShadowCommandBuffer->endRenderPass();
+      cb.endRenderPass();
     }
   }
 
-  if (mShaderPack->getPointShadowPass()) {
+  if (mShaderPack->getPointShadowPass() && shadowViewCount > 0) {
+    if (mShaderPack->getShadowPass()) {
+      // the point-set passes load and extend the depth the mesh passes wrote to the same maps
+      vk::MemoryBarrier depthWritten(vk::AccessFlagBits::eDepthStencilAttachmentWrite,
+                                     vk::AccessFlagBits::eDepthStencilAttachmentRead |
+                                         vk::AccessFlagBits::eDepthStencilAttachmentWrite);
+      cb.pipelineBarrier(vk::PipelineStageFlagBits::eLateFragmentTests,
+                         vk::PipelineStageFlagBits::eEarlyFragmentTests |
+                             vk::PipelineStageFlagBits::eLateFragmentTests,
+                         {}, depthWritten, {}, {});
+    }
     auto objects = mScene->getPointObjects();
     auto pointShadowPass = mShaderPack->getPointShadowPass();
     std::vector<vk::ClearValue> clearValues;
     clearValues.push_back(vk::ClearDepthStencilValue(1.0f, 0));
 
-    for (uint32_t shadowIdx = 0;
-         shadowIdx < mDirectionalLightShadowSizes.size() + 6 * mPointLightShadowSizes.size() +
-                         mSpotLightShadowSizes.size() + mTexturedLightShadowSizes.size();
-         ++shadowIdx) {
-      uint32_t size = mShadowSizes[shadowIdx];
+    for (uint32_t shadowIdx = 0; shadowIdx < shadowViewCount; ++shadowIdx) {
+      uint32_t size = mShadowMaps->allShadowSizes[shadowIdx];
 
       vk::Viewport viewport{0.f, 0.f, static_cast<float>(size), static_cast<float>(size),
                             0.f, 1.f};
@@ -626,13 +444,12 @@ void Renderer::recordShadows() {
           mShadowFramebuffers[shadowIdx].get(),
           vk::Rect2D({0, 0}, {static_cast<uint32_t>(size), static_cast<uint32_t>(size)}),
           static_cast<uint32_t>(clearValues.size()), clearValues.data()};
-      mShadowCommandBuffer->beginRenderPass(renderPassBeginInfo, vk::SubpassContents::eInline);
-      mShadowCommandBuffer->bindPipeline(
-          vk::PipelineBindPoint::eGraphics,
-          mShaderPackInstance->getPointShadowPassResources().pipeline.get());
+      cb.beginRenderPass(renderPassBeginInfo, vk::SubpassContents::eInline);
+      cb.bindPipeline(vk::PipelineBindPoint::eGraphics,
+                      mShaderPackInstance->getPointShadowPassResources().pipeline.get());
 
-      mShadowCommandBuffer->setViewport(0, viewport);
-      mShadowCommandBuffer->setScissor(0, scissor);
+      cb.setViewport(0, viewport);
+      cb.setScissor(0, scissor);
 
       auto layout = mShaderPackInstance->getPointShadowPassResources().layout.get();
       auto types = pointShadowPass->getUniformBindingTypes();
@@ -643,8 +460,8 @@ void Renderer::recordShadows() {
           sceneSet = setIdx; // bound per draw
           break;
         case shader::UniformBindingType::eLight:
-          mShadowCommandBuffer->bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout,
-                                                   setIdx, mLightSets[shadowIdx].get(), nullptr);
+          cb.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout, setIdx,
+                                mLightSets[shadowIdx].get(), nullptr);
           break;
         default:
           throw std::runtime_error(
@@ -656,16 +473,72 @@ void Renderer::recordShadows() {
         if (objects[objIdx]->getTransparency() >= 1) {
           continue;
         }
-        bindSceneSet(mShadowCommandBuffer.get(), layout, sceneSet, mPointInstances + objIdx);
-        mShadowCommandBuffer->bindVertexBuffers(
-            0, objects[objIdx]->getPointSet()->getVertexBuffer(*mContext).getVulkanBuffer(),
-            vk::DeviceSize(0));
-        mShadowCommandBuffer->draw(objects[objIdx]->getVertexCount(), 1, 0, 0);
+        bindSceneSet(cb, layout, sceneSet, mPointInstances + objIdx);
+        cb.bindVertexBuffers(0,
+                             objects[objIdx]->getPointSet()->getVertexBuffer(*mContext).getVulkanBuffer(),
+                             vk::DeviceSize(0));
+        cb.draw(objects[objIdx]->getVertexCount(), 1, 0, 0);
       }
-      mShadowCommandBuffer->endRenderPass();
+      cb.endRenderPass();
     }
   }
+}
 
+void Renderer::RecordShadowMapBarrier(vk::CommandBuffer cb,
+                                      std::vector<scene::RasterShadowMaps const *> const &maps,
+                                      bool toWrite) {
+  std::vector<vk::ImageMemoryBarrier> barriers;
+  auto add = [&](std::vector<std::shared_ptr<resource::SVRenderTarget>> const &targets) {
+    for (auto const &target : targets) {
+      auto &image = target->getImage();
+      barriers.push_back(vk::ImageMemoryBarrier(
+          toWrite ? vk::AccessFlags{} : vk::AccessFlagBits::eDepthStencilAttachmentWrite,
+          toWrite ? vk::AccessFlagBits::eDepthStencilAttachmentRead |
+                        vk::AccessFlagBits::eDepthStencilAttachmentWrite
+                  : vk::AccessFlagBits::eShaderRead,
+          toWrite ? vk::ImageLayout::eUndefined : vk::ImageLayout::eDepthStencilAttachmentOptimal,
+          toWrite ? vk::ImageLayout::eDepthStencilAttachmentOptimal
+                  : vk::ImageLayout::eShaderReadOnlyOptimal,
+          VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, image.getVulkanImage(),
+          vk::ImageSubresourceRange(getFormatAspectFlags(image.getFormat()), 0, 1, 0,
+                                    image.getArrayLayers())));
+    }
+  };
+  for (auto const *shadowMaps : maps) {
+    add(shadowMaps->directionalReadTargets);
+    add(shadowMaps->pointReadTargets);
+    add(shadowMaps->spotReadTargets);
+    add(shadowMaps->texturedReadTargets);
+  }
+  if (barriers.empty()) {
+    return;
+  }
+  vk::PipelineStageFlags depthTests = vk::PipelineStageFlagBits::eEarlyFragmentTests |
+                                      vk::PipelineStageFlagBits::eLateFragmentTests;
+  cb.pipelineBarrier(toWrite ? vk::PipelineStageFlags(vk::PipelineStageFlagBits::eFragmentShader)
+                             : depthTests,
+                     toWrite ? depthTests
+                             : vk::PipelineStageFlags(vk::PipelineStageFlagBits::eFragmentShader),
+                     {}, {}, {}, barriers);
+}
+
+void Renderer::recordShadows() {
+  if (!mContext->isVulkanAvailable()) {
+    return;
+  }
+
+  mShadowCommandBuffer.reset();
+  mShadowCommandPool = mContext->createCommandPool();
+  mShadowCommandBuffer = mShadowCommandPool->allocateCommandBuffer();
+
+  mShadowCommandBuffer->begin(vk::CommandBufferBeginInfo({}, {}));
+  std::vector<scene::RasterShadowMaps const *> maps;
+  if (mShadowMaps) {
+    maps.push_back(mShadowMaps.get());
+  }
+  RecordShadowMapBarrier(mShadowCommandBuffer.get(), maps, true);
+  recordShadowsInto(mShadowCommandBuffer.get());
+  RecordShadowMapBarrier(mShadowCommandBuffer.get(), maps, false);
   mShadowCommandBuffer->end();
 }
 
@@ -729,16 +602,10 @@ void Renderer::prepareObjects() {
   refreshMaterialsAndTextures();
 }
 
-void Renderer::recordRenderPasses() {
+void Renderer::recordRenderPassesInto(vk::CommandBuffer cb) {
   mModelCache.clear();
   mLineSetCache.clear();
   mPointSetCache.clear();
-
-  mRenderCommandBuffer.reset();
-  mRenderCommandPool = mContext->createCommandPool();
-  mRenderCommandBuffer = mRenderCommandPool->allocateCommandBuffer();
-
-  mRenderCommandBuffer->begin(vk::CommandBufferBeginInfo({}, {}));
 
   // classify shapes
   uint32_t numGbufferPasses = mShaderPack->getGbufferPasses().size();
@@ -799,44 +666,54 @@ void Renderer::recordRenderPasses() {
   auto passes = mShaderPack->getNonShadowPasses();
   bool postRecorded = !hasPostChain();
   for (uint32_t pass_index = 0; pass_index < passes.size(); ++pass_index) {
+    auto pass = passes[pass_index];
+    auto gbufferPass = std::dynamic_pointer_cast<shader::GbufferPassParser>(pass);
+    auto pointPass = std::dynamic_pointer_cast<shader::PointPassParser>(pass);
+    if (!mShaderPackInstance->isPassActive(pass_index)) {
+      if (gbufferPass) {
+        gbufferIndex++;
+      } else if (pointPass) {
+        pointIndex++;
+      }
+      continue;
+    }
+
     SVULKAN2_PROFILE_BLOCK("Record render pass" + std::to_string(pass_index));
 
-    auto pass = passes[pass_index];
     if (!postRecorded) {
       auto inputs = pass->getInputTextureNames();
       if (std::find(inputs.begin(), inputs.end(), kRasterPostResult) != inputs.end()) {
-        recordPostChain();
+        recordPostChainInto(cb);
         postRecorded = true;
       }
     }
 
-    float scale = 1.f; // TODO: fix
-    // float scale = pass->getResolutionScale();
-    uint32_t passWidth = static_cast<uint32_t>(mWidth * scale);
-    uint32_t passHeight = static_cast<uint32_t>(mHeight * scale);
+    float scale = pass->getResolutionScale();
+    uint32_t passWidth = scaledExtent(static_cast<uint32_t>(mWidth), scale);
+    uint32_t passHeight = scaledExtent(static_cast<uint32_t>(mHeight), scale);
 
     vk::Viewport viewport{0.f, 0.f, static_cast<float>(passWidth), static_cast<float>(passHeight),
                           0.f, 1.f};
     vk::Rect2D scissor{vk::Offset2D{0u, 0u}, vk::Extent2D{static_cast<uint32_t>(passWidth),
                                                           static_cast<uint32_t>(passHeight)}};
 
-    uint32_t colorCount = pass->getTextureOutputLayout()->elements.size();
+    uint32_t colorCount = mShaderPackInstance->getActiveColorOutputCount(pass_index);
     std::vector<vk::ClearValue> clearValues(
         mConfig->msaa == vk::SampleCountFlagBits::e1 ? colorCount : colorCount * 2,
         vk::ClearColorValue(std::array<float, 4>{0.f, 0.f, 0.f, 0.f}));
-
-    clearValues.push_back(vk::ClearDepthStencilValue(1.0f, 0));
+    if (mShaderPackInstance->getDepthRenderTargetName(*pass).has_value()) {
+      clearValues.push_back(vk::ClearDepthStencilValue(1.0f, 0));
+    }
     vk::RenderPassBeginInfo renderPassBeginInfo{
         mShaderPackInstance->getNonShadowPassResources().at(pass_index).renderPass.get(),
         mFramebuffers[pass_index].get(),
         vk::Rect2D({0, 0}, {static_cast<uint32_t>(passWidth), static_cast<uint32_t>(passHeight)}),
         static_cast<uint32_t>(clearValues.size()), clearValues.data()};
-    mRenderCommandBuffer->beginRenderPass(renderPassBeginInfo, vk::SubpassContents::eInline);
-    mRenderCommandBuffer->bindPipeline(
-        vk::PipelineBindPoint::eGraphics,
-        mShaderPackInstance->getNonShadowPassResources().at(pass_index).pipeline.get());
-    mRenderCommandBuffer->setViewport(0, viewport);
-    mRenderCommandBuffer->setScissor(0, scissor);
+    cb.beginRenderPass(renderPassBeginInfo, vk::SubpassContents::eInline);
+    cb.bindPipeline(vk::PipelineBindPoint::eGraphics,
+                    mShaderPackInstance->getNonShadowPassResources().at(pass_index).pipeline.get());
+    cb.setViewport(0, viewport);
+    cb.setScissor(0, scissor);
 
     auto types = pass->getUniformBindingTypes();
 
@@ -848,16 +725,16 @@ void Renderer::recordRenderPasses() {
     for (uint32_t i = 0; i < types.size(); ++i) {
       switch (types[i]) {
       case shader::UniformBindingType::eCamera:
-        mRenderCommandBuffer->bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout, i,
-                                                 mCameraSet.get(), nullptr);
+        cb.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout, i, mCameraSet.get(),
+                              nullptr);
         break;
       case shader::UniformBindingType::eScene:
-        mRenderCommandBuffer->bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout, i,
-                                                 mSceneSet.get(), nullptr);
+        cb.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout, i, mSceneSet.get(),
+                              nullptr);
         break;
       case shader::UniformBindingType::eTextures:
-        mRenderCommandBuffer->bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout, i,
-                                                 mInputTextureSets[pass_index].get(), nullptr);
+        cb.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout, i,
+                              mInputTextureSets[pass_index].get(), nullptr);
         break;
       case shader::UniformBindingType::eGPUScene:
         sceneSet = i;
@@ -868,20 +745,20 @@ void Renderer::recordRenderPasses() {
     }
     auto bindInstance = [&](uint32_t instance) {
       if (sceneSet) {
-        bindSceneSet(mRenderCommandBuffer.get(), layout, *sceneSet, instance);
+        bindSceneSet(cb, layout, *sceneSet, instance);
       }
     };
 
-    if (auto gbufferPass = std::dynamic_pointer_cast<shader::GbufferPassParser>(pass)) {
+    if (gbufferPass) {
       for (uint32_t i = 0; i < shapes[gbufferIndex].size(); ++i) {
         auto shape = shapes[gbufferIndex][i];
         bindInstance(shapeInstances[gbufferIndex][i]);
-        mRenderCommandBuffer->bindVertexBuffers(
-            0, shape->mesh->getVertexBuffer(*mContext).getVulkanBuffer(), vk::DeviceSize(0));
-        mRenderCommandBuffer->bindIndexBuffer(
-            shape->mesh->getIndexBuffer(*mContext).getVulkanBuffer(), 0, vk::IndexType::eUint32);
-        mRenderCommandBuffer->setCullMode(shape->material->getCullMode());
-        mRenderCommandBuffer->drawIndexed(shape->mesh->getTriangleCount() * 3, 1, 0, 0, 0);
+        cb.bindVertexBuffers(0, shape->mesh->getVertexBuffer(*mContext).getVulkanBuffer(),
+                             vk::DeviceSize(0));
+        cb.bindIndexBuffer(shape->mesh->getIndexBuffer(*mContext).getVulkanBuffer(), 0,
+                           vk::IndexType::eUint32);
+        cb.setCullMode(shape->material->getCullMode());
+        cb.drawIndexed(shape->mesh->getTriangleCount() * 3, 1, 0, 0, 0);
       }
       gbufferIndex++;
     } else if (auto linePass = std::dynamic_pointer_cast<shader::LinePassParser>(pass)) {
@@ -890,42 +767,56 @@ void Renderer::recordRenderPasses() {
         if (lineObj->getTransparency() < 1) {
           bindInstance(mLineInstances + index);
           mLineSetCache.insert(lineObj->getLineSet());
-          mRenderCommandBuffer->setLineWidth(lineObj->getLineWidth());
-          mRenderCommandBuffer->bindVertexBuffers(
-              0, lineObj->getLineSet()->getVertexBuffer(*mContext).getVulkanBuffer(),
-              vk::DeviceSize(0));
-          mRenderCommandBuffer->draw(lineObj->getLineSet()->getVertexCount(), 1, 0, 0);
+          cb.setLineWidth(lineObj->getLineWidth());
+          cb.bindVertexBuffers(0,
+                               lineObj->getLineSet()->getVertexBuffer(*mContext).getVulkanBuffer(),
+                               vk::DeviceSize(0));
+          cb.draw(lineObj->getLineSet()->getVertexCount(), 1, 0, 0);
         }
       }
-    } else if (auto pointPass = std::dynamic_pointer_cast<shader::PointPassParser>(pass)) {
+    } else if (pointPass) {
       for (uint32_t i = 0; i < pointsets[pointIndex].size(); ++i) {
         uint32_t objectIndex = pointsets[pointIndex][i];
         auto &pointObj = pointsetObjects[objectIndex];
         if (pointObj->getTransparency() < 1) {
           bindInstance(mPointInstances + objectIndex);
           mPointSetCache.insert(pointObj->getPointSet());
-          mRenderCommandBuffer->bindVertexBuffers(
+          cb.bindVertexBuffers(
               0, pointObj->getPointSet()->getVertexBuffer(*mContext).getVulkanBuffer(),
               vk::DeviceSize(0));
-          mRenderCommandBuffer->draw(pointObj->getVertexCount(), 1, 0, 0);
+          cb.draw(pointObj->getVertexCount(), 1, 0, 0);
         }
       }
       pointIndex++;
     } else {
       bindInstance(0);
-      mRenderCommandBuffer->draw(3, 1, 0, 0);
+      cb.draw(3, 1, 0, 0);
     }
-    mRenderCommandBuffer->endRenderPass();
+    cb.endRenderPass();
   }
   if (!postRecorded) {
     throw std::runtime_error(std::string("the shader pack lists post-processing passes but no "
                                          "pass samples their result, sampler") +
                              kRasterPostResult);
   }
+}
+
+void Renderer::recordRenderPasses() {
+  mRenderCommandBuffer.reset();
+  mRenderCommandPool = mContext->createCommandPool();
+  mRenderCommandBuffer = mRenderCommandPool->allocateCommandBuffer();
+
+  mRenderCommandBuffer->begin(vk::CommandBufferBeginInfo({}, {}));
+  recordRenderPassesInto(mRenderCommandBuffer.get());
   mRenderCommandBuffer->end();
 }
 
 void Renderer::prepareRender(scene::Camera &camera) {
+  // The per-camera command buffers reset below may still be executing: a member camera of a
+  // raster group reaches this function through its own take_picture(), whose submission neither
+  // the group nor the caller's semaphores wait for.
+  drainPerCameraSubmission();
+
   if (mLastVersion != mScene->getVersion()) {
     logger::info("Scene updated");
     mRequiresRecord = true;
@@ -957,26 +848,9 @@ void Renderer::prepareRender(scene::Camera &camera) {
     auto spotLights = mScene->getSpotLights();
     auto texturedLights = mScene->getTexturedLights();
 
-    // The shader loops run to these counts over fixed-size arrays in SceneBuffer, and the
-    // upload truncates to those arrays (shadowed lights first): the counts must be clamped the
-    // same way or the loops read past the arrays.
-    auto sceneLayout = mShaderPack->getShaderInputLayouts()->sceneBufferLayout;
-    auto clampToShader = [&](char const *name, size_t count) {
-      if (sceneLayout) {
-        auto it = sceneLayout->elements.find(name);
-        if (it != sceneLayout->elements.end() && it->second.member &&
-            it->second.member->size > 0) {
-          count = std::min<size_t>(count, it->second.size / it->second.member->size);
-        }
-      }
-      return static_cast<int>(count);
-    };
-    int numPointLights = clampToShader("pointLights", pointLights.size());
-    int numDirectionalLights = clampToShader("directionalLights", directionalLights.size());
-    int numSpotLights = clampToShader("spotLights", spotLights.size());
-
     mPointLightShadowSizes.clear();
     mDirectionalLightShadowSizes.clear();
+    mDirectionalLightShadowCascades.clear();
     mSpotLightShadowSizes.clear();
     mTexturedLightShadowSizes.clear();
 
@@ -988,6 +862,7 @@ void Renderer::prepareRender(scene::Camera &camera) {
     for (auto l : directionalLights) {
       if (l->isShadowEnabled()) {
         mDirectionalLightShadowSizes.push_back(l->getShadowMapSize());
+        mDirectionalLightShadowCascades.push_back(l->getShadowCascadeCount());
       }
     }
     for (auto l : spotLights) {
@@ -1028,58 +903,123 @@ void Renderer::prepareRender(scene::Camera &camera) {
       }
     }
 
-    setSpecializationConstant<int>("NUM_POINT_LIGHTS", numPointLights);
-    setSpecializationConstant<int>("NUM_DIRECTIONAL_LIGHTS", numDirectionalLights);
-    setSpecializationConstant<int>("NUM_SPOT_LIGHTS", numSpotLights);
+    // Shadow limits are properties of the newly selected pass graph, not of the previous
+    // instance. A group trimmed to Albedo/other non-lighting targets has no shadow pass.
 
+    // the light counts size the scene set's light arrays and the shaders' loops; changing one
+    // rebuilds the pipelines and the light buffers
+    setSpecializationConstant<int>("NUM_POINT_LIGHTS", pointLights.size());
+    setSpecializationConstant<int>("NUM_DIRECTIONAL_LIGHTS", directionalLights.size());
+    setSpecializationConstant<int>("NUM_SPOT_LIGHTS", spotLights.size());
     setSpecializationConstant<int>("NUM_POINT_LIGHT_SHADOWS", mPointLightShadowSizes.size());
     setSpecializationConstant<int>("NUM_DIRECTIONAL_LIGHT_SHADOWS",
                                    mDirectionalLightShadowSizes.size());
     setSpecializationConstant<int>("NUM_SPOT_LIGHT_SHADOWS", mSpotLightShadowSizes.size());
     setSpecializationConstant<int>("NUM_TEXTURED_LIGHT_SHADOWS", mTexturedLightShadowSizes.size());
+
+    if (mShaderPack->getShadowPass() && mShaderPackInstance &&
+        mShaderPackInstance->needsShadowPass()) {
+      auto lightBufferLayout = mShaderPack->getShaderInputLayouts()->lightBufferLayout;
+      auto activeShadowMaps = mScene->getRasterShadowMaps(mConfig->depthFormat);
+      if (!mShadowMaps || mShadowMaps != activeShadowMaps ||
+          !mShadowMaps->matches(mConfig->depthFormat, lightBufferLayout->size,
+                                mDirectionalLightShadowSizes, mDirectionalLightShadowCascades,
+                                mPointLightShadowSizes, mSpotLightShadowSizes,
+                                mTexturedLightShadowSizes)) {
+        mRequiresRebuild = true;
+      }
+    }
   }
 
+  bool rebuilt = false;
   if (mRequiresRebuild || mSpecializationConstantsChanged) {
     SVULKAN2_PROFILE_BLOCK("Rebuilding Pipeline");
     mRequiresRecord = true;
+    rebuilt = true;
 
     preparePipelines();
 
+    if (mShaderPackInstance->needsShadowPass()) {
+      if (mDirectionalLightShadowSizes.size() > mShaderPack->getMaxDirectionalShadowCount()) {
+        throw std::runtime_error("The scene contains too many directional "
+                                 "lights that cast shadows.");
+      }
+      if (mPointLightShadowSizes.size() > mShaderPack->getMaxPointShadowCount()) {
+        throw std::runtime_error("The scene contains too many point "
+                                 "lights that cast shadows.");
+      }
+      if (mSpotLightShadowSizes.size() > mShaderPack->getMaxSpotShadowCount()) {
+        throw std::runtime_error("The scene contains too many spot "
+                                 "lights that cast shadows.");
+      }
+      if (mTexturedLightShadowSizes.size() > mShaderPack->getMaxTexturedShadowCount()) {
+        throw std::runtime_error("The scene contains too many textured lights.");
+      }
+    }
+
     prepareRenderTargets(mWidth, mHeight);
-    if (mShaderPack->getShadowPass()) {
+    if (mShaderPackInstance->needsShadowPass()) {
       prepareShadowRenderTargets();
       prepareShadowFramebuffers();
+    } else {
+      mShadowMaps.reset();
+      mShadowFramebuffers.clear();
     }
 
     prepareFramebuffers(mWidth, mHeight);
     prepareInputTextureDescriptorSets();
-    mSpecializationConstantsChanged = false;
-    mRequiresRebuild = false;
 
-    if (mShaderPack->getShadowPass()) {
+    if (mShaderPackInstance->needsShadowPass()) {
       prepareLightBuffers();
+    } else {
+      mLightSets.clear();
     }
-    prepareSceneBuffer();
+    if (mShaderPackInstance->needsSceneSet()) {
+      prepareSceneBuffer();
+    } else {
+      mShadowBuffer.reset();
+      mSceneBuffer.reset();
+      mSceneSet.reset();
+      mPointLightBuffer.buffer.reset();
+      mDirectionalLightBuffer.buffer.reset();
+      mSpotLightBuffer.buffer.reset();
+    }
     prepareCameraBuffer();
 
     if (camera.getWidth() != mWidth || camera.getHeight() != mHeight) {
       throw std::runtime_error("Camera size and renderer size does not match. "
                                "Please resize camera first.");
     }
+    // only a complete rebuild clears the flags: one that threw (too many lights for the
+    // uniform buffers, a camera of another size) is retried by the next frame
+    mSpecializationConstantsChanged = false;
+    mRequiresRebuild = false;
   }
 
   if (mRequiresRecord) {
+    // A grouped member's own take_picture() runs this function through render() and clears the
+    // dirty flags read by prepareGroupedFrame(), which would then resubmit a command buffer
+    // recorded against the previous descriptor sets, pass graph, and images. The group consumes
+    // this latch; it clears it again after its own prepareRender().
+    mGroupRecordPending = mGroupedSingleSubmit;
     prepareObjects();
 
     recordUpload();
 
-    {
-      SVULKAN2_PROFILE_BLOCK("Record shadow draw calls");
-      recordShadows();
-    }
-    {
-      SVULKAN2_PROFILE_BLOCK("Record render draw calls");
-      recordRenderPasses();
+    if (!mGroupedSingleSubmit) {
+      if (mShaderPackInstance->needsShadowPass()) {
+        SVULKAN2_PROFILE_BLOCK("Record shadow draw calls");
+        recordShadows();
+      } else {
+        mShadowCommandBuffer.reset();
+      }
+      {
+        SVULKAN2_PROFILE_BLOCK("Record render draw calls");
+        recordRenderPasses();
+      }
+    } else {
+      mShadowCommandBuffer.reset();
+      mRenderCommandBuffer.reset();
     }
 
     if (mExecutionMode == RenderExecutionMode::eCpuManaged) {
@@ -1089,8 +1029,12 @@ void Renderer::prepareRender(scene::Camera &camera) {
       uploadGpuResources(camera);
       mContext->getQueue().waitIdle();
     } else {
-      // the instance table follows the draws just recorded and holds no GPU-owned state
+      // the instance table follows the draws just recorded and holds no GPU-owned state;
+      // a mid-run rebuild also reallocates the CPU-owned scene/light buffers.
       uploadInstances();
+      if (rebuilt) {
+        writeSceneLightBuffers();
+      }
     }
   }
 
@@ -1108,17 +1052,45 @@ void Renderer::prepareRender(scene::Camera &camera) {
   }
 }
 
+void Renderer::drainPerCameraSubmission() {
+  if (!mPerCameraSubmissionInFlight) {
+    return;
+  }
+  mContext->waitIdle();
+  mPerCameraSubmissionInFlight = false;
+}
+
 void Renderer::writeCameraBufferCpu(scene::Camera &camera) {
   camera.uploadToDevice(*mCameraBufferCpu,
                         *mShaderPack->getShaderInputLayouts()->cameraBufferLayout);
 }
 
 void Renderer::writeSceneLightBuffers() {
-  mScene->uploadToDevice(*mSceneBuffer,
-                         *mShaderPack->getShaderInputLayouts()->sceneBufferLayout);
+  if (!mSceneBuffer) {
+    return;
+  }
+  packLights();
+  auto const &layout = *mShaderPack->getShaderInputLayouts()->sceneBufferLayout;
+  glm::vec4 ambientLight = mScene->getAmbientLight();
+  mSceneBuffer->upload(&ambientLight, sizeof(ambientLight),
+                       layout.elements.at("ambientLight").offset);
 
-  if (mShaderPack->getShadowPass()) {
-    mScene->uploadShadowToDevice(*mShadowBuffer, mLightBuffers,
+  auto writeLights = [](LightBufferBinding &light, auto const &lights) {
+    if (!light.buffer || lights.empty()) {
+      return;
+    }
+    if (lights.size() > light.capacity) {
+      // the light counts change only with a rebuild, which reallocates the buffers
+      throw std::runtime_error("the scene has more lights than its light buffers hold");
+    }
+    light.buffer->upload(lights.data(), lights.size() * sizeof(lights[0]));
+  };
+  writeLights(mPointLightBuffer, mLights.point);
+  writeLights(mDirectionalLightBuffer, mLights.directional);
+  writeLights(mSpotLightBuffer, mLights.spot);
+  if (mShaderPackInstance && mShaderPackInstance->needsShadowPass() && mShadowMaps &&
+      mShadowBuffer) {
+    mScene->uploadShadowToDevice(*mShadowBuffer, *mShadowMaps,
                                  *mShaderPack->getShaderInputLayouts()->shadowBufferLayout);
   }
 }
@@ -1143,9 +1115,12 @@ void Renderer::uploadCpuSceneLightState() {
   if (!mContext->isVulkanAvailable()) {
     return;
   }
-  if (!mSceneBuffer) {
+  if (!mShaderPackInstance) {
     throw std::runtime_error(
         "uploadCpuSceneLightState failed: renderer resources are not prepared");
+  }
+  if (!mSceneBuffer) {
+    return;
   }
   writeSceneLightBuffers();
 }
@@ -1177,6 +1152,64 @@ void Renderer::forceUploadCameraBuffer(scene::Camera &camera) {
   }
 }
 
+bool Renderer::hasActiveShadows() const {
+  return mShaderPackInstance && mShaderPackInstance->needsShadowPass() && mShadowMaps &&
+         !mShadowMaps->allWriteTargets.empty();
+}
+
+bool Renderer::wantsPointShadowPass() const {
+  return mShaderPack->getPointShadowPass() != nullptr && mScene &&
+         !mScene->getPointObjects().empty();
+}
+
+bool Renderer::prepareGroupedFrame(scene::Camera &camera) {
+  if (!mContext->isVulkanAvailable()) {
+    return false;
+  }
+  if (!mScene) {
+    throw std::runtime_error("setScene must be called before rendering");
+  }
+  // A member camera's own take_picture() ran prepareRender() outside the group: it recorded or
+  // rebuilt against state this group's command buffer predates, and cleared the dirty flags that
+  // are checked below. Its submission also may not have finished when the group's next frame
+  // overwrites the same render targets.
+  drainPerCameraSubmission();
+  bool memberRecorded = mGroupRecordPending;
+  bool needsPrepare = memberRecorded || mRequiresRebuild || mSpecializationConstantsChanged ||
+                      mRequiresRecord || !mShaderPackInstance ||
+                      mLastVersion != mScene->getVersion() ||
+                      mEnvironmentMap != mScene->getEnvironmentMap();
+  if (!needsPrepare && mGPUSceneSet &&
+      mLastMaterialVersion != resource::SVMetallicMaterial::getGlobalVersion()) {
+    if (refreshMaterialsAndTextures()) {
+      mRequiresRecord = true;
+      needsPrepare = true;
+    }
+  }
+  if (!needsPrepare) {
+    return false;
+  }
+  prepareRender(camera);
+  // the group records the command buffer next; nothing is stale until a member records again
+  mGroupRecordPending = false;
+  return true;
+}
+
+bool Renderer::shouldRenderShadows(bool &wantsPointShadow) const {
+  wantsPointShadow = false;
+  if (!hasActiveShadows()) {
+    return false;
+  }
+  wantsPointShadow = wantsPointShadowPass();
+  // the maps are shared by every camera of the scene: reuse them only when they hold exactly
+  // what this pack draws, point-cloud shadows included or not, whichever camera rendered first
+  if (mShadowMaps->renderedShadowEpoch == mScene->getShadowEpoch() &&
+      mShadowMaps->renderedWithPointShadow == wantsPointShadow) {
+    return false;
+  }
+  return true;
+}
+
 void Renderer::render(scene::Camera &camera, std::vector<vk::Semaphore> const &waitSemaphores,
                       std::vector<vk::PipelineStageFlags> const &waitStages,
                       std::vector<vk::Semaphore> const &signalSemaphores, vk::Fence fence) {
@@ -1188,14 +1221,33 @@ void Renderer::render(scene::Camera &camera, std::vector<vk::Semaphore> const &w
   }
   SVULKAN2_PROFILE_BLOCK("Record & Submit");
   prepareRender(camera);
+  if (!mRenderCommandBuffer) {
+    if (mShaderPackInstance->needsShadowPass()) {
+      recordShadows();
+    }
+    recordRenderPasses();
+  }
 
   if (mExecutionMode == RenderExecutionMode::eCpuManaged) {
     uploadGpuResources(camera);
   }
 
-  std::array<vk::CommandBuffer, 2> cbs = {mShadowCommandBuffer.get(),
-                                          mRenderCommandBuffer.get()};
-  mContext->getQueue().submit(cbs, waitSemaphores, waitStages, signalSemaphores, fence);
+  bool wantsPointShadow = false;
+  if (shouldRenderShadows(wantsPointShadow)) {
+    if (!mShadowCommandBuffer) {
+      recordShadows();
+    }
+    std::array<vk::CommandBuffer, 2> cbs = {mShadowCommandBuffer.get(),
+                                            mRenderCommandBuffer.get()};
+    mContext->getQueue().submit(cbs, waitSemaphores, waitStages, signalSemaphores, fence);
+    mShadowMaps->renderedShadowEpoch = mScene->getShadowEpoch();
+    mShadowMaps->renderedWithPointShadow = wantsPointShadow;
+    mScene->noteRasterShadowsRendered();
+  } else {
+    mContext->getQueue().submit(mRenderCommandBuffer.get(), waitSemaphores, waitStages,
+                                signalSemaphores, fence);
+  }
+  mPerCameraSubmissionInFlight = mGroupedSingleSubmit;
 }
 
 void Renderer::render(
@@ -1212,15 +1264,34 @@ void Renderer::render(
   }
   SVULKAN2_PROFILE_BLOCK("Record & Submit");
   prepareRender(camera);
+  if (!mRenderCommandBuffer) {
+    if (mShaderPackInstance->needsShadowPass()) {
+      recordShadows();
+    }
+    recordRenderPasses();
+  }
 
   if (mExecutionMode == RenderExecutionMode::eCpuManaged) {
     uploadGpuResources(camera);
   }
 
-  std::array<vk::CommandBuffer, 2> cbs = {mShadowCommandBuffer.get(),
-                                          mRenderCommandBuffer.get()};
-  mContext->getQueue().submit(cbs, waitSemaphores, waitStageMasks, waitValues, signalSemaphores,
-                              signalValues, {});
+  bool wantsPointShadow = false;
+  if (shouldRenderShadows(wantsPointShadow)) {
+    if (!mShadowCommandBuffer) {
+      recordShadows();
+    }
+    std::array<vk::CommandBuffer, 2> cbs = {mShadowCommandBuffer.get(),
+                                            mRenderCommandBuffer.get()};
+    mContext->getQueue().submit(cbs, waitSemaphores, waitStageMasks, waitValues, signalSemaphores,
+                                signalValues, {});
+    mShadowMaps->renderedShadowEpoch = mScene->getShadowEpoch();
+    mShadowMaps->renderedWithPointShadow = wantsPointShadow;
+    mScene->noteRasterShadowsRendered();
+  } else {
+    mContext->getQueue().submit(mRenderCommandBuffer.get(), waitSemaphores, waitStageMasks,
+                                waitValues, signalSemaphores, signalValues, {});
+  }
+  mPerCameraSubmissionInFlight = mGroupedSingleSubmit;
 }
 
 std::vector<std::string> Renderer::getDisplayTargetNames() const {
@@ -1249,9 +1320,22 @@ std::vector<std::string> Renderer::getRenderTargetNames() const {
     return {};
   }
 
+  if (mShaderPackInstance && !mConfig->requestedTargets.empty()) {
+    std::vector<std::string> names;
+    auto formats = mShaderPackInstance->getRenderTargetFormats();
+    names.reserve(formats.size());
+    for (auto const &[name, _] : formats) {
+      names.push_back(name);
+    }
+    return names;
+  }
+
   std::unordered_set<std::string> names;
   for (auto pass : mShaderPack->getNonShadowPasses()) {
-    auto depthName = mShaderPackInstance->getDepthRenderTargetName(*pass);
+    std::optional<std::string> depthName =
+        (mConfig->shareGbufferDepths && dynamic_cast<shader::GbufferPassParser const *>(pass.get()))
+            ? std::optional<std::string>("GbufferDepth")
+            : pass->getDepthRenderTargetName();
     if (depthName.has_value()) {
       names.insert(depthName.value());
     }
@@ -1356,12 +1440,15 @@ void Renderer::display(std::string const &renderTargetName, vk::Image backBuffer
 }
 
 void Renderer::prepareSceneBuffer() {
-  if (mShaderPack->getShadowPass()) {
+  if (mShaderPackInstance->needsShadowPass()) {
     mShadowBuffer = core::Buffer::CreateUniform(
         *mContext, mShaderPack->getShaderInputLayouts()->shadowBufferLayout->size);
+  } else {
+    mShadowBuffer.reset();
   }
   mSceneBuffer = core::Buffer::CreateUniform(
       *mContext, mShaderPack->getShaderInputLayouts()->sceneBufferLayout->size);
+  // the light buffers are allocated for the new set once its bindings are known
   auto layout = mShaderPackInstance->getSceneDescriptorSetLayout();
 
   mSceneSet = std::move(mContext->getDevice()
@@ -1378,6 +1465,12 @@ void Renderer::prepareSceneBuffer() {
           mContext->getDevice(), mSceneSet.get(),
           {{vk::DescriptorType::eUniformBuffer, mSceneBuffer->getVulkanBuffer(), nullptr}}, {},
           bindingIndex);
+    } else if (binding.name == "PointLights") {
+      mPointLightBuffer.binding = static_cast<int>(bindingIndex);
+    } else if (binding.name == "DirectionalLights") {
+      mDirectionalLightBuffer.binding = static_cast<int>(bindingIndex);
+    } else if (binding.name == "SpotLights") {
+      mSpotLightBuffer.binding = static_cast<int>(bindingIndex);
     } else if (binding.name == "ShadowBuffer") {
       updateDescriptorSets(
           mContext->getDevice(), mSceneSet.get(),
@@ -1385,26 +1478,34 @@ void Renderer::prepareSceneBuffer() {
           bindingIndex);
     } else if (binding.name == "samplerPointLightDepths") {
       std::vector<std::tuple<vk::ImageView, vk::Sampler>> textures;
-      for (auto t : mPointShadowReadTargets) {
-        textures.push_back({t->getImageView(), t->getSampler()});
+      if (mShadowMaps) {
+        for (auto const &t : mShadowMaps->pointReadTargets) {
+          textures.push_back({t->getImageView(), t->getSampler()});
+        }
       }
       updateArrayDescriptorSets(mContext->getDevice(), mSceneSet.get(), textures, bindingIndex);
     } else if (binding.name == "samplerDirectionalLightDepths") {
       std::vector<std::tuple<vk::ImageView, vk::Sampler>> textures;
-      for (auto t : mDirectionalShadowReadTargets) {
-        textures.push_back({t->getImageView(), t->getSampler()});
+      if (mShadowMaps) {
+        for (auto const &t : mShadowMaps->directionalReadTargets) {
+          textures.push_back({t->getImageView(), t->getSampler()});
+        }
       }
       updateArrayDescriptorSets(mContext->getDevice(), mSceneSet.get(), textures, bindingIndex);
     } else if (binding.name == "samplerSpotLightDepths") {
       std::vector<std::tuple<vk::ImageView, vk::Sampler>> textures;
-      for (auto t : mSpotShadowReadTargets) {
-        textures.push_back({t->getImageView(), t->getSampler()});
+      if (mShadowMaps) {
+        for (auto const &t : mShadowMaps->spotReadTargets) {
+          textures.push_back({t->getImageView(), t->getSampler()});
+        }
       }
       updateArrayDescriptorSets(mContext->getDevice(), mSceneSet.get(), textures, bindingIndex);
     } else if (binding.name == "samplerTexturedLightDepths") {
       std::vector<std::tuple<vk::ImageView, vk::Sampler>> textures;
-      for (auto t : mTexturedLightShadowReadTargets) {
-        textures.push_back({t->getImageView(), t->getSampler()});
+      if (mShadowMaps) {
+        for (auto const &t : mShadowMaps->texturedReadTargets) {
+          textures.push_back({t->getImageView(), t->getSampler()});
+        }
       }
       updateArrayDescriptorSets(mContext->getDevice(), mSceneSet.get(), textures, bindingIndex);
     } else if (binding.name == "samplerTexturedLightTextures") {
@@ -1475,6 +1576,7 @@ void Renderer::prepareSceneBuffer() {
       throw std::runtime_error("unrecognized uniform binding in scene \"" + binding.name + "\"");
     }
   }
+  allocateLightBuffers();
 } // namespace renderer
 
 // A host-visible buffer of the scene set, rewritten in place from the CPU.
@@ -1565,6 +1667,43 @@ void Renderer::ensureGPUBuffers(uint32_t instanceCount, uint32_t objectCount) {
   }
 }
 
+void Renderer::packLights() {
+  mLights.clear();
+  // textured light i samples samplerTexturedLightTextures[i]
+  int textured = 0;
+  mLights.append(*mScene,
+                 [&](std::shared_ptr<resource::SVTexture> const &) { return textured++; });
+}
+
+void Renderer::allocateLightBuffers() {
+  packLights();
+  auto allocate = [&](LightBufferBinding &light, char const *name, size_t count, size_t stride) {
+    light.buffer.reset();
+    if (light.binding < 0) {
+      return;
+    }
+    // the shader arrays hold one light more than the count, so none is empty
+    light.capacity = count + 1;
+    vk::DeviceSize size = light.capacity * stride;
+    if (size > mContext->getPhysicalDeviceLimits().maxUniformBufferRange) {
+      throw std::runtime_error(std::string("the scene has ") + std::to_string(count) + " " +
+                               name + " lights; their uniform buffer of " +
+                               std::to_string(size) + " bytes exceeds the device limit of " +
+                               std::to_string(mContext->getPhysicalDeviceLimits()
+                                                  .maxUniformBufferRange) +
+                               " bytes");
+    }
+    light.buffer = createSceneBuffer(*mContext, size, vk::BufferUsageFlagBits::eUniformBuffer);
+    writeBufferBinding(mContext->getDevice(), mSceneSet.get(), light.binding,
+                       vk::DescriptorType::eUniformBuffer, *light.buffer);
+  };
+  allocate(mPointLightBuffer, "point", mLights.point.size(), sizeof(scene::GpuPointLight));
+  allocate(mDirectionalLightBuffer, "directional", mLights.directional.size(),
+           sizeof(scene::GpuDirectionalLight));
+  allocate(mSpotLightBuffer, "spot and textured", mLights.spot.size(),
+           sizeof(scene::GpuSpotLight));
+}
+
 bool Renderer::refreshMaterialsAndTextures() {
   uint64_t version = resource::SVMetallicMaterial::getGlobalVersion();
   auto objects = mScene->getObjects();
@@ -1573,11 +1712,8 @@ bool Renderer::refreshMaterialsAndTextures() {
   mTextures.resize(1); // slot 0: the default texture
   mTextureIndices.clear();
 
-  // Register a texture in textures[] and return its slot; -1 for no texture.
+  // Register a texture in textures[] and return its slot.
   auto textureIndex = [&](std::shared_ptr<resource::SVTexture> const &t) -> int32_t {
-    if (!t) {
-      return -1;
-    }
     auto [it, inserted] =
         mTextureIndices.try_emplace(t.get(), static_cast<int32_t>(mTextures.size()));
     if (inserted) {
@@ -1588,7 +1724,8 @@ bool Renderer::refreshMaterialsAndTextures() {
     return it->second;
   };
 
-  std::vector<GPUMaterial> gpuMaterials;
+  std::vector<scene::GpuMaterial> gpuMaterials;
+  std::vector<std::pair<uint8_t, vk::CullModeFlagBits>> drawStates;
   for (auto obj : objects) {
     for (auto const &shape : obj->getModel()->getShapes()) {
       auto mat = std::static_pointer_cast<resource::SVMetallicMaterial>(shape->material);
@@ -1596,14 +1733,10 @@ bool Renderer::refreshMaterialsAndTextures() {
                .second) {
         continue;
       }
-      GPUMaterial &g = gpuMaterials.emplace_back();
-      std::memcpy(&g, &mat->getBuffer(), sizeof(resource::SVMetallicMaterial::Buffer));
-      g.baseColorTexture = textureIndex(mat->getBaseColorTexture());
-      g.roughnessTexture = textureIndex(mat->getRoughnessTexture());
-      g.normalTexture = textureIndex(mat->getNormalTexture());
-      g.metallicTexture = textureIndex(mat->getMetallicTexture());
-      g.emissionTexture = textureIndex(mat->getEmissionTexture());
-      g.transmissionTexture = textureIndex(mat->getTransmissionTexture());
+      gpuMaterials.push_back(scene::packMaterial(*mat, textureIndex));
+      float opacity = mat->getOpacity();
+      uint8_t opacityBucket = opacity == 0.f ? 0 : (opacity != 1.f ? 1 : 2);
+      drawStates.emplace_back(opacityBucket, mat->getCullMode());
       mMaterials.push_back(mat);
     }
   }
@@ -1617,7 +1750,10 @@ bool Renderer::refreshMaterialsAndTextures() {
           continue;
         }
         for (auto const &t : customTextures(*obj, name, elem)) {
-          if (t && t->getDescription().dim != 2) {
+          if (!t) {
+            continue;
+          }
+          if (t->getDescription().dim != 2) {
             throw std::runtime_error("render body texture \"" + name +
                                      "\" must be 2D: shaders sample per-object textures "
                                      "from textures[] (sampler2D)");
@@ -1641,13 +1777,13 @@ bool Renderer::refreshMaterialsAndTextures() {
     mMaterialCapacity =
         std::max({materialCount, mMaterialCapacity * 2, mContext->getMaxNumMaterials()});
     mMaterialBuffer = createSceneBuffer(
-        *mContext, sizeof(GPUMaterial) * mMaterialCapacity,
+        *mContext, sizeof(scene::GpuMaterial) * mMaterialCapacity,
         vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eUniformBuffer);
     writeBufferBinding(mContext->getDevice(), mGPUSceneSet.get(), 2,
                        vk::DescriptorType::eStorageBuffer, *mMaterialBuffer);
     writeBufferBinding(mContext->getDevice(), mGPUSceneSet.get(), 5,
                        vk::DescriptorType::eUniformBufferDynamic, *mMaterialBuffer,
-                       sizeof(GPUMaterial));
+                       sizeof(scene::GpuMaterial));
     rebound = true;
   }
   if (!gpuMaterials.empty()) {
@@ -1669,6 +1805,34 @@ bool Renderer::refreshMaterialsAndTextures() {
                                vk::DescriptorType::eCombinedImageSampler, slots, {}, {}),
         nullptr);
     mBoundTextures = std::move(textures);
+    rebound = true;
+  }
+
+  if (drawStates != mMaterialDrawStates) {
+    mMaterialDrawStates = std::move(drawStates);
+    rebound = true;
+  }
+
+  // A shadow map stores the silhouette of each caster, and the shadow pass reads only this
+  // coverage from materials[]: editing any of it changes the stored shadows without a scene
+  // update, so the shared maps must be marked dirty and the grouped frame re-recorded. The
+  // first fill is also dirty: the maps may have been rendered from materials this renderer
+  // never saw.
+  std::vector<ShadowCoverage> shadowCoverage;
+  shadowCoverage.reserve(mMaterials.size());
+  for (auto const &material : mMaterials) {
+    constexpr auto baseColorSlot = resource::SVMetallicMaterial::eBaseColor;
+    glm::vec4 transform = material->getTextureTransform(baseColorSlot);
+    shadowCoverage.push_back(
+        {.baseColorAlpha = material->getBuffer().baseColor.a,
+         .baseColorTransform = {transform.x, transform.y, transform.z, transform.w},
+         .baseColorTexture = material->getTexture(baseColorSlot),
+         .alphaMode = material->getAlphaMode(),
+         .alphaCutoff = material->getAlphaCutoff()});
+  }
+  if (shadowCoverage != mShadowCoverage) {
+    mShadowCoverage = std::move(shadowCoverage);
+    mScene->markShadowsDirty();
     rebound = true;
   }
 
@@ -1748,7 +1912,7 @@ void Renderer::bindSceneSet(vk::CommandBuffer commandBuffer, vk::PipelineLayout 
   if (instance < mInstances.size()) {
     offsets[0] = instance * mInstanceStride;
     if (auto const &material = mInstances[instance].material) {
-      offsets[1] = mMaterialIndices.at(material.get()) * sizeof(GPUMaterial);
+      offsets[1] = mMaterialIndices.at(material.get()) * sizeof(scene::GpuMaterial);
     }
   }
   commandBuffer.bindDescriptorSets(vk::PipelineBindPoint::eGraphics, layout, set,
@@ -1756,30 +1920,27 @@ void Renderer::bindSceneSet(vk::CommandBuffer commandBuffer, vk::PipelineLayout 
 }
 
 void Renderer::prepareLightBuffers() {
-  auto lightBufferLayout = mShaderPack->getShaderInputLayouts()->lightBufferLayout;
+  uint32_t numShadows =
+      mShadowMaps ? static_cast<uint32_t>(mShadowMaps->lightBuffers.size()) : 0u;
 
-  uint32_t numShadows = mPointLightShadowSizes.size() * 6 + mDirectionalLightShadowSizes.size() +
-                        mSpotLightShadowSizes.size() + mTexturedLightShadowSizes.size();
-
-  // too many shadow sets
   if (numShadows * 2 < mLightSets.size()) {
-    uint32_t newSize = numShadows;
-    mLightSets.resize(newSize);
-    mLightBuffers.resize(newSize);
+    mLightSets.resize(numShadows);
   }
 
-  // too few shadow sets
-  for (uint32_t i = mLightSets.size(); i < numShadows; ++i) {
-    auto layout = mShaderPackInstance->getLightDescriptorSetLayout();
-    mLightBuffers.push_back(core::Buffer::CreateUniform(*mContext, lightBufferLayout->size));
+  auto layout = mShaderPackInstance->getLightDescriptorSetLayout();
+  while (mLightSets.size() < numShadows) {
     auto shadowSet = std::move(mContext->getDevice()
                                    .allocateDescriptorSetsUnique(vk::DescriptorSetAllocateInfo(
                                        mDescriptorPool.get(), 1, &layout))
                                    .front());
     mLightSets.push_back(std::move(shadowSet));
+  }
+
+  for (uint32_t i = 0; i < numShadows; ++i) {
     updateDescriptorSets(
-        mContext->getDevice(), mLightSets.back().get(),
-        {{vk::DescriptorType::eUniformBuffer, mLightBuffers.back()->getVulkanBuffer(), nullptr}},
+        mContext->getDevice(), mLightSets[i].get(),
+        {{vk::DescriptorType::eUniformBuffer, mShadowMaps->lightBuffers[i]->getVulkanBuffer(),
+          nullptr}},
         {}, 0);
   }
 }
@@ -1790,6 +1951,10 @@ void Renderer::prepareInputTextureDescriptorSets() {
 
   mInputTextureSets.clear();
   for (uint32_t i = 0; i < passes.size(); ++i) {
+    if (!mShaderPackInstance->isPassActive(i)) {
+      mInputTextureSets.push_back({});
+      continue;
+    }
     auto layout = layouts[i];
     if (layout) {
       mInputTextureSets.push_back(
@@ -1876,8 +2041,7 @@ void Renderer::setCustomCubemap(std::string const &name,
   mCustomCubemaps[name] = cubemap;
 }
 
-void Renderer::recordPostChain() {
-  auto commandBuffer = mRenderCommandBuffer.get();
+void Renderer::recordPostChainInto(vk::CommandBuffer commandBuffer) {
   auto &source = mRenderTargets.at(kRasterPostSource)->getImage();
   auto &result = mRenderTargets.at(kRasterPostResult)->getImage();
   // the pass sampling the result counts as a reader of the source (shader_pack_instance.cpp),
@@ -2008,7 +2172,11 @@ void Renderer::setCustomProperty(std::string const &name, glm::vec4 p) {
 
 std::shared_ptr<resource::SVRenderTarget>
 Renderer::getRenderTarget(std::string const &name) const {
-  return mRenderTargets.at(name);
+  auto it = mRenderTargets.find(name);
+  if (it == mRenderTargets.end()) {
+    throw std::runtime_error("render target \"" + name + "\" is not available");
+  }
+  return it->second;
 }
 
 core::Buffer &Renderer::getCameraBuffer() {

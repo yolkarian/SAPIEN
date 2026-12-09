@@ -1,5 +1,6 @@
 #version 460
 #extension GL_EXT_ray_tracing : require
+#extension GL_EXT_ray_query : require
 #extension GL_EXT_scalar_block_layout : enable
 #extension GL_EXT_nonuniform_qualifier : enable
 
@@ -12,6 +13,8 @@ hitAttributeEXT vec3 attribs;
 #include "push_constant.glsl"
 
 layout(location = 0) rayPayloadInEXT Ray ray;
+
+#include "outputs.glsl"
 
 #define SET_NUM 1
 #include "./scene_set.glsl"
@@ -28,9 +31,12 @@ void unpackVertex(uint index, uint geometryIndex, out vec3 position, out vec3 no
 #include "./shading.glsl"
 
 // Light-sampling pdf of the emissive triangle this ray hit, seen from the vertex the ray left;
-// 0 when the triangle is not in the emissive table. w0, w1, w2 are its world vertices.
-float hitEmissiveLightPdf(int instanceId, vec3 w0, vec3 w1, vec3 w2, vec3 worldPosition) {
-  if (emissiveCount <= 0 || emissiveBase.b[instanceId] < 0) {
+// 0 when light sampling could not have produced this hit: the triangle is not in the emissive
+// table, or it is a single-sided one hit from behind (estimateEmissiveTriangles samples only the
+// front side of those, and the table's emission.w marks them).
+float hitEmissiveLightPdf(int instanceId, vec3 w0, vec3 w1, vec3 w2, vec3 worldPosition,
+                          bool isInside) {
+  if (RT_EMISSIVE_COUNT <= 0 || emissiveBase.b[instanceId] < 0) {
     return 0.0;
   }
   vec3 cr = cross(w1 - w0, w2 - w0);
@@ -39,9 +45,15 @@ float hitEmissiveLightPdf(int instanceId, vec3 w0, vec3 w1, vec3 w2, vec3 worldP
   if (area2 <= 0.0 || cosL <= 1e-6) {
     return 0.0;
   }
+  uint index = uint(emissiveBase.b[instanceId] + gl_PrimitiveID);
+  // A single-sided emitter is only light-sampled from its front face, so a hit from behind has
+  // no light-sampling pdf at all. Returning a nonzero one made NEE weight that light by 0 and
+  // drop it, and made MIS dim light that BSDF sampling alone found correctly.
+  if (emissiveTriangles.t[index].emission.w <= 0.5 && isInside) {
+    return 0.0;
+  }
   vec3 d = worldPosition - ray.scatterOrigin;
-  return emissiveLightPdf(uint(emissiveBase.b[instanceId] + gl_PrimitiveID), dot(d, d), cosL,
-                          area2);
+  return emissiveLightPdf(index, dot(d, d), cosL, area2);
 }
 
 void main() {
@@ -71,7 +83,8 @@ void main() {
   vec3 worldShadingNormal = normalize(vec3(shadingNormal * gl_WorldToObjectEXT));
   vec3 worldPosition = gl_WorldRayOriginEXT + gl_WorldRayDirectionEXT * gl_HitTEXT;
   vec3 worldTangent = normalize(vec3(gl_ObjectToWorldEXT * vec4(tangent, 0.0)));
-  bool isInside = gl_HitKindEXT == gl_HitKindBackFacingTriangleEXT;
+  // geometricNormal * gl_WorldToObjectEXT always points outward even under mirrored transforms.
+  bool isInside = dot(worldGeometricNormal, gl_WorldRayDirectionEXT) > 0.0;
   if (isInside) {
     worldGeometricNormal = -worldGeometricNormal;
     worldShadingNormal = -worldShadingNormal;
@@ -79,77 +92,57 @@ void main() {
   if (dot(worldShadingNormal, worldGeometricNormal) < 0.0)
     worldShadingNormal = -worldShadingNormal;
 
-  Material mat = materials[nonuniformEXT(materialIndex)].m;
-  TextureIndex ti = textureIndices.t[materialIndex];
-  vec3 baseColor = mat.baseColor.rgb;
-  float alpha = mat.baseColor.a;
-  if (ti.diffuse >= 0) {
-    vec4 c = texture(textures[nonuniformEXT(ti.diffuse)],
-                      uv * mat.textureTransforms[0].zw + mat.textureTransforms[0].xy);
-    baseColor *= c.rgb;
-    alpha *= c.a;
+  Material mat = materials.m[materialIndex];
+  vec4 base = mat.baseColor;
+  float texelAlpha = 1.0;
+  if (mat.baseColorTexture >= 0) {
+    vec4 texel = texture(textures[nonuniformEXT(mat.baseColorTexture)],
+                         materialUV(mat.textureTransforms[0], uv));
+    base *= texel;
+    texelAlpha = texel.a;
   }
   float metallic = mat.metallic;
-  if (ti.metallic >= 0)
-    metallic = texture(textures[nonuniformEXT(ti.metallic)],
-                       uv * mat.textureTransforms[3].zw + mat.textureTransforms[3].xy).x;
+  if (mat.metallicTexture >= 0)
+    metallic = texture(textures[nonuniformEXT(mat.metallicTexture)],
+                       materialUV(mat.textureTransforms[3], uv)).x;
   float roughness = mat.roughness;
-  if (ti.roughness >= 0)
-    roughness = texture(textures[nonuniformEXT(ti.roughness)],
-                        uv * mat.textureTransforms[1].zw + mat.textureTransforms[1].xy).x;
-  roughness = clamp(roughness, 0.045, 1.0);
+  if (mat.roughnessTexture >= 0)
+    roughness = texture(textures[nonuniformEXT(mat.roughnessTexture)],
+                        materialUV(mat.textureTransforms[1], uv)).x;
   vec3 texNormal = vec3(0.0, 0.0, 1.0);
-  if (ti.normal >= 0)
-    texNormal = normalize(texture(textures[nonuniformEXT(ti.normal)],
-                                  uv * mat.textureTransforms[2].zw + mat.textureTransforms[2].xy).xyz * 2.0 - 1.0);
-  vec3 emission = mat.emission.rgb;
-  float strength = mat.emission.a;
-  if (ti.emission >= 0)
-    emission *= texture(textures[nonuniformEXT(ti.emission)],
-                        uv * mat.textureTransforms[4].zw + mat.textureTransforms[4].xy).rgb;
-  emission *= strength;
-  float transmission = mat.transmission;
-  if (ti.transmission >= 0)
-    transmission = texture(textures[nonuniformEXT(ti.transmission)],
-                           uv * mat.textureTransforms[5].zw + mat.textureTransforms[5].xy).x;
+  if (mat.normalTexture >= 0)
+    texNormal = normalize(texture(textures[nonuniformEXT(mat.normalTexture)],
+                                  materialUV(mat.textureTransforms[2], uv)).xyz * 2.0 - 1.0);
+  vec3 emission = mat.emissionColor * mat.emissionStrength;
+  if (mat.emissionTexture >= 0)
+    emission *= texture(textures[nonuniformEXT(mat.emissionTexture)],
+                        materialUV(mat.textureTransforms[4], uv)).rgb;
+  float transmission = mat.transmissionWeight;
+  if (mat.transmissionTexture >= 0)
+    transmission = texture(textures[nonuniformEXT(mat.transmissionTexture)],
+                           materialUV(mat.textureTransforms[5], uv)).x;
 
-  // Stochastic transparency of path rays: go on in the same direction. The MIS state still
-  // belongs to the vertex the ray left.
-  if (rnd(ray.seed) < obj.transparency) {
+  vec3 localPos = p0 * b0 + p1 * b1 + p2 * b2;
+  vec3 prevWorldPos = instancePoint(prevTlasInstances.i[gl_InstanceID], localPos);
+
+  // A segment inside a translucent body crossed its absorbing medium (transmission_depth).
+  vec3 absorbed = isInside ? exp(-openpbrAbsorption(mat) * gl_HitTEXT) : vec3(1.0);
+
+  // geometry_opacity and object transparency: the uncovered part lets the path ray go straight
+  // on. The MIS state still belongs to the vertex the ray left.
+  float coverage =
+      materialCoverage(mat, texelAlpha) * (1.0 - clamp(obj.transparency, 0.0, 1.0));
+  if (rnd(ray.seed) >= coverage) {
     ray.origin = worldPosition;
-    ray.attenuation = vec3(1.0);
-    ray.normal = worldShadingNormal;
-    ray.albedo = baseColor;
-    ray.segmentation = obj.segmentation;
-    ray.radiance = vec3(0.0);
+    ray.attenuation = absorbed;
+    ray.diffuseAttenuation = vec3(0.0);
+    ray.emission = vec3(0.0);
+    ray.directDiffuse = vec3(0.0);
+    ray.directSpecular = vec3(0.0);
+    // the path goes straight on through the uncovered part: not a scattering event, so the AOV
+    // class of the vertex the ray left carries on
+    ray.scattered = 0;
     return;
-  }
-
-  float specular = max(mat.fresnel, 0.0);
-  transmission = clamp(transmission, 0.0, 1.0);
-  transmission = 1.0 - clamp(alpha, 0.0, 1.0) * (1.0 - transmission);
-  metallic = clamp(metallic, 0.0, 1.0);
-  float ior = clamp(mat.ior, 1.01, 4.0);
-  float diffuseWeight = (1.0 - metallic) * (1.0 - transmission);
-  transmission = (1.0 - metallic) * transmission;
-  vec3 specularColor = (specular * 0.08) * (1.0 - metallic) + baseColor * metallic;
-  vec3 diffuseColor = baseColor * diffuseWeight;
-
-  float diffuseProb = maxVec3(diffuseColor);
-  float specularProb = maxVec3(specularColor);
-  float transmissionProb = transmission;
-  float total = diffuseProb + specularProb + transmissionProb;
-  if (total > 1e-6) {
-    diffuseProb /= total; specularProb /= total; transmissionProb /= total;
-  } else {
-    diffuseProb = specularProb = transmissionProb = 0.0;
-  }
-  if (total > 1e-6) {
-    if (diffuseProb > 1e-6) diffuseProb += 0.1;
-    if (specularProb > 1e-6) specularProb += 0.1;
-    if (transmissionProb > 1e-6) transmissionProb += 0.1;
-    total = diffuseProb + specularProb + transmissionProb;
-    diffuseProb /= total; specularProb /= total; transmissionProb /= total;
   }
 
   vec3 V = normalize(-ray.direction);
@@ -165,49 +158,33 @@ void main() {
   if (dot(worldShadingNormal, worldGeometricNormal) <= 0.0)
     worldShadingNormal = worldGeometricNormal;
   worldTangent -= worldShadingNormal * dot(worldShadingNormal, worldTangent);
+  if (dot(worldTangent, worldTangent) < 1e-6) {
+    vec3 axis = abs(worldShadingNormal.x) < 0.95 ? vec3(1, 0, 0) : vec3(0, 1, 0);
+    worldTangent = cross(axis, worldShadingNormal);
+  }
   worldTangent = normalize(worldTangent);
   worldShadingBitangent = normalize(cross(worldShadingNormal, worldTangent));
-  tbn = mat3(worldTangent, worldShadingBitangent, worldShadingNormal);
-  float eta = isInside ? ior : (1.0 / ior);
 
-  Surface s;
-  s.pos = worldPosition;
-  s.N = worldShadingNormal;
-  s.Ng = worldGeometricNormal;
-  s.V = V;
-  s.baseColor = baseColor;
-  s.diffuseColor = diffuseColor;
-  s.specularColor = specularColor;
-  s.roughness = roughness;
-  s.transmissionWeight = transmission;
-  s.eta = eta;
-  s.diffuseProb = diffuseProb;
-  s.specularProb = specularProb;
-  s.transmissionProb = transmissionProb;
+  OpenPBR m = openpbrSurface(mat, base.rgb, metallic, roughness, transmission, isInside);
+  Surface s = makeSurface(worldPosition, worldTangent, worldShadingBitangent, worldShadingNormal,
+                          worldGeometricNormal, V, m);
 
   // emission found by this ray, weighted against light-sampling it from the previous vertex
   float emissionWeight = bsdfHitWeight(
       ray.bsdfPdf, hitEmissiveLightPdf(instanceId, gl_ObjectToWorldEXT * vec4(p0, 1.0),
                                        gl_ObjectToWorldEXT * vec4(p1, 1.0),
-                                       gl_ObjectToWorldEXT * vec4(p2, 1.0), worldPosition));
-  ray.radiance = emission * emissionWeight + estimateDirect(s);
-
-  float rand = rnd(ray.seed);
-  vec3 attenuation = vec3(0.0);
-  vec3 L = worldShadingNormal;
-  if (diffuseProb > 1e-5 && rand <= diffuseProb) {
-    sampleDiffuse(ray.seed, tbn, V, diffuseColor, L, attenuation);
-    attenuation /= diffuseProb;
-  } else if (specularProb > 1e-5 && rand <= diffuseProb + specularProb) {
-    sampleGGXReflection(ray.seed, tbn, V, roughness, specularColor, L, attenuation);
-    attenuation /= specularProb;
-  } else if (transmissionProb > 1e-5) {
-    sampleGGXTransmission(ray.seed, tbn, V, eta, roughness, L, attenuation);
-    attenuation *= transmission / transmissionProb * baseColor;
+                                       gl_ObjectToWorldEXT * vec4(p2, 1.0), worldPosition,
+                                       isInside));
+  ray.emission = emission * openpbrEmissionFactor(m, s.wo.z) * emissionWeight * absorbed;
+  DirectLighting dl = estimateDirectSplit(s);
+  ray.directDiffuse = dl.diffuse * absorbed;
+  ray.directSpecular = dl.specular * absorbed;
+  sampleBsdf(s);
+  ray.attenuation *= absorbed;
+  ray.diffuseAttenuation *= absorbed;
+  if (ray.recordAovs != 0) {
+    writeGeometricAovs(true, worldPosition, vec3(0.0), worldShadingNormal, base.rgb,
+                       obj.segmentation, prevWorldPos);
   }
-  setContinuation(s, L);
-  ray.attenuation = attenuation;
-  ray.normal = worldShadingNormal;
-  ray.albedo = baseColor;
-  ray.segmentation = obj.segmentation;
+  ray.scattered = 1;
 }

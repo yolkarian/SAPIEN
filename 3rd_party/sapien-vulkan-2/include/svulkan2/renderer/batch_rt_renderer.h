@@ -50,48 +50,6 @@ struct BatchEnvironmentRow {
 };
 static_assert(sizeof(BatchEnvironmentRow) == 64);
 
-struct BatchPointLightRow {
-  glm::vec3 position;
-  float radius{0.f};
-  glm::vec3 rgb;
-  float padding{0.f};
-};
-static_assert(sizeof(BatchPointLightRow) == 32);
-
-struct BatchDirectionalLightRow {
-  glm::vec3 direction;
-  float softness{0.f};
-  glm::vec3 rgb;
-  float padding{0.f};
-};
-static_assert(sizeof(BatchDirectionalLightRow) == 32);
-
-struct BatchSpotLightRow {
-  glm::mat4 viewMat{1};
-  glm::mat4 projMat{1};
-  glm::vec3 rgb;
-  int padding0{0};
-  glm::vec3 position;
-  int padding1{0};
-  float fovInner{0.f};
-  float fovOuter{0.f};
-  int textureId{-1};
-  int padding2{0};
-};
-static_assert(sizeof(BatchSpotLightRow) == 176);
-
-struct BatchParallelogramLightRow {
-  glm::vec3 rgb;
-  float padding0{0.f};
-  glm::vec3 position;
-  float padding1{0.f};
-  glm::vec3 edge0;
-  float padding2{0.f};
-  glm::vec3 edge1;
-  float padding3{0.f};
-};
-static_assert(sizeof(BatchParallelogramLightRow) == 64);
-
 /** Group-level batched ray tracing: one command buffer and one queue submit render every camera
  *  of a camera group.
  *
@@ -164,6 +122,11 @@ public:
    *  environment map selection from the current CPU state of the environment scenes */
   void uploadSceneLightState();
 
+  /** Repack materials[] when a material changed since the last call; the previous frame must
+   *  have finished. Throws, before anything is recorded, when a material samples a texture the
+   *  group did not have at initialize(). */
+  void uploadMaterials();
+
   /** record every environment's acceleration structure refit and the group dispatch, then
    *  submit once: `wait` at `waitValue` must be reached first, and `signal` is signalled with
    *  `signalValue` when the frame completed */
@@ -190,7 +153,7 @@ private:
   std::vector<vk::DescriptorImageInfo> environmentMapInfos();
   void writeDescriptors();
   void refreshEnvironmentRows();
-  void refreshLightRows();
+  void refreshLightRows(bool allowNewTextures);
   void updatePushConstant();
 
   std::shared_ptr<core::Context> mContext;
@@ -210,16 +173,24 @@ private:
   std::vector<std::string> mPictureNames;
   std::map<std::string, vk::Format> mPictureFormats;
   std::map<std::string, std::unique_ptr<core::Buffer>> mPictureBuffers;
-  vk::DeviceSize mPictureBytes{};
+  // bytes per picture of the group's output buffers: each picture has its own format, so its own
+  // row size
+  std::map<std::string, vk::DeviceSize> mPictureBytes;
 
-  std::vector<vk::Buffer> mMaterialBuffers;
+  // the group's materials in materials[] order; mTextureSlots maps a texture to textures[].
+  // The keys own the textures: mTextures holds only image views, and a raw-pointer key would let
+  // a freed texture's address be reused by a new one (skipping both the promised error and the
+  // upload of the new image).
+  std::vector<std::shared_ptr<resource::SVMetallicMaterial>> mMaterials;
+  std::unique_ptr<core::Buffer> mMaterialBuffer;
+  uint64_t mMaterialVersion{}; // SVMetallicMaterial global version last packed
+  std::unordered_map<std::shared_ptr<resource::SVTexture>, int> mTextureSlots;
   std::vector<std::pair<vk::ImageView, vk::Sampler>> mTextures;
   std::unique_ptr<core::Buffer> mCameraBuffer;
   vk::DeviceSize mCameraSlotSize{};
   std::unique_ptr<core::Buffer> mEnvironmentBuffer;
   std::unique_ptr<core::Buffer> mCameraOrderBuffer;
   std::unique_ptr<core::Buffer> mGeometryInstanceBuffer;
-  std::unique_ptr<core::Buffer> mTextureIndexBuffer;
   std::unique_ptr<core::Buffer> mObjectBuffer;
   std::unique_ptr<core::Buffer> mPointInstanceBuffer;
   std::vector<vk::Buffer> mVertexBuffers;
@@ -230,10 +201,8 @@ private:
   std::unique_ptr<core::Buffer> mSpotLightBuffer;
   std::unique_ptr<core::Buffer> mParallelogramLightBuffer;
 
-  std::vector<BatchPointLightRow> mPointLightHost;
-  std::vector<BatchDirectionalLightRow> mDirectionalLightHost;
-  std::vector<BatchSpotLightRow> mSpotLightHost;
-  std::vector<BatchParallelogramLightRow> mParallelogramLightHost;
+  // every environment's lights, concatenated in environment order
+  scene::LightTable mLights;
 
   std::map<std::string, std::variant<int, float>> mProperties;
 

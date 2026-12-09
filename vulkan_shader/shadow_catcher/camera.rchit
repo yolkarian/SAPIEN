@@ -1,5 +1,6 @@
 #version 460
 #extension GL_EXT_ray_tracing : require
+#extension GL_EXT_ray_query : require
 #extension GL_EXT_scalar_block_layout : enable
 #extension GL_EXT_nonuniform_qualifier : enable
 
@@ -10,9 +11,9 @@ hitAttributeEXT vec3 attribs;
 #include "geometry.glsl"
 #include "light.glsl"
 #include "push_constant.glsl"
+#include "../common/openpbr.glsl"
 
 layout(location = 0) rayPayloadInEXT Ray ray;
-layout(location = 1) rayPayloadInEXT ShadowRay shadowRay;
 
 layout(set = 1, binding = 0) uniform accelerationStructureEXT tlas;
 
@@ -21,15 +22,11 @@ layout(set = 1, binding = 1) readonly buffer GeometryInstances
   GeometryInstance i[];
 } geometryInstances;
 
+// one record per material (common/material.glsl); binding 3 is unused
 layout(set = 1, binding = 2) readonly buffer Materials
 {
-  Material m;
-} materials[];
-
-layout(set = 1, binding = 3) readonly buffer TextureIndices
-{
-  TextureIndex t[];
-} textureIndices;
+  Material m[];
+} materials;
 
 layout(set = 1, binding = 4) uniform sampler2D textures[];
 
@@ -97,209 +94,23 @@ float maxVec3(vec3 v) {
   return max(v.x, max(v.y, v.z));
 }
 
-float schlickFresnel(float cosTheta) {
-  float m = clamp(1.0 - cosTheta, 0.0, 1.0);
-  float m2 = m * m;
-  return m2 * m2 * m;
-}
+#include "../common/rt_shadow.glsl"
 
-float dielectricFresnel(float cosTheta, float eta) {
-// https://www.cs.cornell.edu/~srm/publications/EGSR07-btdf.pdf (eq. 22)
-// eta: target ior / input ior
-  float c = abs(cosTheta);
-  float g = eta * eta - 1.0 + c * c;
-  if (g > 0.0) {
-    g = sqrt(g);
-    float A = (g - c) / (g + c);
-    float B = (c * (g + c) - 1.0) / (c * (g - c) + 1.0);
-    return 0.5 * A * A * (1.0 + B * B);
+// Light reaching origin from direction L within tMax, after transparent occluders.
+vec3 traceShadow(vec3 origin, vec3 L, float tMax, uint mask) {
+  if (tMax <= 0.001) {
+    return vec3(1.0);
   }
-  return 1.0;
+  return traceShadowTransmittance(origin, L, 0.001, tMax, mask);
 }
 
-vec3 diffuseBRDF(in vec3 albedo, in float dotNL, in float dotNV) {
-  return M_1_PI * albedo;
-  // float f = (1.0 - 0.5 * schlickFresnel(dotNL)) * (1.0 - 0.5 * schlickFresnel(dotNV));
-  // return  M_1_PI * f * albedo;
-}
-
-// D
-float ggxNormalDistribution(float dotNH, float a2) {
-  float d = max(dotNH * dotNH * (a2 - 1.0) + 1.0, 1e-5);
-  return a2 / (d * d * M_PI);
-}
-
-// G
-float smithGGXMaskingShadowing(float dotNL, float dotNV, float a2) {
-  float A = dotNV * sqrt(a2 + (1.0 - a2) * dotNL * dotNL);
-  float B = dotNL * sqrt(a2 + (1.0 - a2) * dotNV * dotNV);
-  return 2.0 * dotNL * dotNV / max(A + B, 1e-6);
-}
-
-vec3 ggxBRDF(float dotNL, float dotNV, float dotNH, float dotVH, float roughness, vec3 F0) {
-  float a = roughness * roughness;
-  float a2 = a * a;
-
-  vec3 F = F0 + (1.0 - F0) * schlickFresnel(dotVH);
-  float D = ggxNormalDistribution(dotNH, a2);
-  float G = smithGGXMaskingShadowing(dotNL, dotNV, a2);
-
-  return F * D * G / max(4.0 * dotNL * dotNV, 1e-6);
-}
-
-vec3 evalDiffuse(in float dotNL, in float dotNV, in vec3 albedo) {
-  return dotNL *  diffuseBRDF(albedo, dotNL, dotNV);
-}
-
-void sampleDiffuse(inout uint seed, in mat3 tbn, in vec3 V, in vec3 albedo, out vec3 L, out vec3 attenuation) {
-  vec3 N = tbn[2];
-  L = tbn * cosineSampleHemisphere(seed);  // PDF = dotNL / PI
-  float dotNL = dot(N, L);
-  float dotNV = dot(N, V);
-  vec3 f = diffuseBRDF(albedo, dotNL, dotNV);
-  attenuation = f * M_PI;  // attenuation = dotNL * BRDF / PDF
+// the BSDF times cos toward world direction L at a surface with shading frame `frame`
+vec3 catcherBsdf(OpenPBR m, mat3 frame, vec3 wo, vec3 L) {
+  return openpbrEvalReflection(m, wo, L * frame);
 }
 
 
-vec3 sampleNormalDistribution(inout uint seed, in float a2) {
-  a2 = max(a2, 1e-6);
-  float u0 = rnd(seed);
-  float u1 = rnd(seed);
-
-  // sample the GGX distribution
-  float z1 = clamp((1.0 - u1) / (1.0 + (a2 - 1.0) * u1), 0.0, 1.0);
-  float cosTheta = sqrt(z1);
-  float sinTheta = sqrt(1.0 - z1);
-  float phi = 2.0 * M_PI * u0;
-  vec3 H = vec3(sinTheta * cos(phi), sinTheta * sin(phi), cosTheta);
-
-  return H;  // PDF = D * dotNH / (4 * dotVH)
-}
-
-vec3 evalGGXReflection(float dotNL, float dotNV, float dotNH, float dotVH, float roughness, vec3 F0) {
-  return dotNL * ggxBRDF(dotNL, dotNV, dotNH, dotVH, roughness, F0);
-}
-
-void sampleGGXReflection(inout uint seed, in mat3 tbn, vec3 V, float roughness,vec3 F0,  out vec3 L, out vec3 attenuation) {
-  vec3 N = tbn[2];
-  float a = roughness * roughness;
-  float a2 =  a*a;
-
-  vec3 H = tbn * sampleNormalDistribution(seed, a2);
-
-  L = 2 * dot(V, H) * H - V;
-
-  float dotNL = dot(N, L);
-  float dotNV = dot(N, V);
-  if (dotNL <= 0.0 || dotNV <= 0.0) {
-    attenuation = vec3(0.0);
-    return;
-  }
-
-  float dotNH = clamp(dot(N, H), 1e-6, 1.0);
-  float dotVH = clamp(dot(V, H), 1e-6, 1.0);
-  vec3 F = F0 + (1.0 - F0) * schlickFresnel(dotVH);
-  float G = smithGGXMaskingShadowing(dotNL, dotNV, a2);
-  attenuation = F * G * dotVH / max(dotNH * dotNV, 1e-6);
-}
-
-
-vec3 evalGGXTransmission(vec3 N, vec3 L, vec3 V, float eta, float roughness) {
-// eta is ior of source over ior of target, eta1 / eta2
-// air to water: 1 / 1.3
-
-  float a = roughness * roughness;
-  float a2 = a * a;
-
-  if (dot(N, L) < 0) {
-    // refraction
-
-    vec3 h = -(eta * V + L);
-    float h2 = dot(h, h);
-    if (h2 < 1e-6) {
-      return vec3(0.0);
-    }
-    vec3 H = normalize(h);
-
-    float dotVH = dot(V, H);
-    if (dotVH < 1e-6) {
-      return vec3(0.0);
-    }
-
-    float dotLH = clamp(abs(dot(L, H)), 1e-6, 1.0);
-    float dotNL = clamp(abs(dot(N, L)), 1e-6, 1.0);
-    float dotNV = clamp(abs(dot(N, V)), 1e-6, 1.0);
-    float dotNH = clamp(abs(dot(N, H)), 1e-6, 1.0);
-
-    float F = dielectricFresnel(dotVH, 1.0 / eta);
-    float D = ggxNormalDistribution(dotNH, a2);
-    float G = smithGGXMaskingShadowing(dotNL, dotNV, a2);
-
-    float A = (dotLH * dotVH) / (dotNL * dotNV);
-    float B = dotLH / eta + dotVH;
-    B = clamp(B * B, 1e-6, 1.0);
-
-    float result = A * (1.0 - F) * D * G / B;
-
-    return dotNL * vec3(result);
-  } else {
-    // reflection
-    vec3 H = normalize(V + L);
-
-    float dotNH = clamp(dot(N, H), 1e-6, 1.0);
-    float dotVH = clamp(dot(V, H), 1e-6, 1.0);
-    float dotNL = clamp(dot(N, L), 1e-6, 1.0);
-    float dotNV = clamp(dot(N, V), 1e-6, 1.0);
-
-    float F = dielectricFresnel(dotVH, 1.0 / eta);
-    float D = ggxNormalDistribution(dotNH, a2);
-    float G = smithGGXMaskingShadowing(dotNL, dotNV, a2);
-
-    float result = F * D * G / (4.0 * dotNL * dotNV);
-
-    return dotNL * vec3(result);
-  }
-}
-
-void sampleGGXTransmission(inout uint seed, in mat3 tbn, vec3 V, float eta, float roughness, out vec3 L, out vec3 attenuation) {
-// eta is ior of camera side over ior of light side
-// tracing air into water: 1 / 1.3
-  vec3 N = tbn[2];
-
-  float a = roughness * roughness;
-  float a2 = a * a;
-
-  vec3 H = tbn * sampleNormalDistribution(seed, a2);
-
-  float dotVH = clamp(dot(V, H), 1e-6, 1.0);
-  float dotNV = clamp(dot(N, V), 1e-6, 1.0);
-  float dotNH = clamp(dot(N, H), 1e-6, 1.0);
-
-  float F = dielectricFresnel(dotVH, 1.0 / eta);
-  if (rnd(seed) <= F) {
-    // reflection
-    L = 2 * dot(V, H) * H - V;
-    float dotNL = max(dot(N, L), 1e-6);
-    float G = smithGGXMaskingShadowing(dotNL, dotNV, a2);
-    float result = G * dotVH / (dotNV * dotNH);
-
-    attenuation = vec3(result);
-  } else {
-    // refraction
-    L = refract(-V, H, eta);
-    float dotNL = dot(N, L);
-    float dotLH = dot(L, H);
-
-    float G = smithGGXMaskingShadowing(max(abs(dotNL), 1e-6), dotNV, a2);
-
-    float result = G * dotVH / (dotNV * dotNH);
-
-    attenuation = vec3(result);
-  }
-}
-
-
-vec3 traceDirectionalLights(vec3 pos, vec3 normal, vec3 diffuseColor, vec3 specularColor, float roughness, float transmissionWeight, float eta, out vec3 resultNoShadow) {
+vec3 traceDirectionalLights(vec3 pos, OpenPBR m, mat3 frame, vec3 wo, out vec3 resultNoShadow) {
   vec3 result = vec3(0.0);
   resultNoShadow = vec3(0.0);
 
@@ -307,7 +118,6 @@ vec3 traceDirectionalLights(vec3 pos, vec3 normal, vec3 diffuseColor, vec3 specu
     DirectionalLight light = directionalLights.l[i];
     vec3 emission = light.rgb;
     vec3 L = normalize(-light.direction);
-    vec3 V = normalize(-ray.direction);
     if (light.softness > 0.0) {
       vec3 tangent = abs(L.z) < 0.999 ? normalize(cross(L, vec3(0, 0, 1)))
                                      : vec3(1, 0, 0);
@@ -317,43 +127,17 @@ vec3 traceDirectionalLights(vec3 pos, vec3 normal, vec3 diffuseColor, vec3 specu
       L = normalize(L + radius * (cos(angle) * tangent + sin(angle) * bitangent));
     }
 
-    uint flags = gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT | gl_RayFlagsSkipClosestHitShaderEXT;
-
-    shadowRay.shadowed = true;
-    traceRayEXT(tlas,
-                flags,
-                0xff,
-                0,
-                0,
-                1,  // miss index
-                pos,
-                0.001,
-                L,
-                1.0e6,
-                1  // payload location
-    );
-
-    vec3 H = normalize(V + L);
-    float dotNH = clamp(dot(normal, H), 1e-6, 1);
-    float dotVH = clamp(dot(V, H), 1e-6, 1);
-    float dotNL = clamp(dot(normal, L), 1e-6, 1);
-    float dotNV = clamp(dot(normal, V), 1e-6, 1);
-
-    vec3 intensity = evalDiffuse(dotNL, dotNV, diffuseColor) * emission;
-    intensity += evalGGXReflection(dotNL, dotNV, dotNH, dotVH, roughness, specularColor) * emission;
-    if (transmissionWeight > 1e-5) {
-      intensity += evalGGXTransmission(normal, L, V, eta, roughness) * emission * transmissionWeight;
-    }
+    vec3 intensity = catcherBsdf(m, frame, wo, L) * emission;
     resultNoShadow += intensity;
-    if (!shadowRay.shadowed) {
-      result += intensity;
+    if (maxVec3(intensity) > 0.0) {
+      result += intensity * traceShadow(pos, L, 1.0e6, 0x02u);
     }
   }
   return result;
 }
 
 
-vec3 traceParallelogramLights(vec3 pos, vec3 normal, vec3 diffuseColor, vec3 specularColor, float roughness, float transmissionWeight, float eta, out vec3 resultNoShadow) {
+vec3 traceParallelogramLights(vec3 pos, OpenPBR m, mat3 frame, vec3 wo, out vec3 resultNoShadow) {
   vec3 result = vec3(0.0);
   resultNoShadow = vec3(0.0);
   for (uint i = 0; i < parallelogramLightCount; ++i) {
@@ -361,101 +145,61 @@ vec3 traceParallelogramLights(vec3 pos, vec3 normal, vec3 diffuseColor, vec3 spe
     vec3 emission = light.rgb;
     vec3 d = light.position + rnd(ray.seed) * light.edge0 + rnd(ray.seed) * light.edge1 - pos;
     float d2 = max(dot(d, d), 1e-6);
-    vec3 L = normalize(d);
-    vec3 V = normalize(-ray.direction);
+    float dist = sqrt(d2);
+    vec3 L = d / dist;
 
     vec3 lnormal = cross(light.edge0, light.edge1);
     float area = length(lnormal);
-    lnormal = normalize(lnormal);
+    if (area <= 1e-12) {
+      continue;
+    }
+    lnormal /= area;
     float dotlnld = dot(lnormal, L); // light normal dot light direction
 
     if (dotlnld > 0.0) {
       emission = emission * dotlnld * area / d2;
-
-      uint flags = gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT | gl_RayFlagsSkipClosestHitShaderEXT;
-      shadowRay.shadowed = true;
-      traceRayEXT(tlas,
-                  flags,
-                  0xff,
-                  0,
-                  0,
-                  1,  // miss index
-                  pos,
-                  0.001,
-                  L,
-                  sqrt(d2) - 0.001,
-                  1  // payload location
-      );
-
-      vec3 H = normalize(V + L);
-      float dotNH = clamp(dot(normal, H), 1e-6, 1);
-      float dotVH = clamp(dot(V, H), 1e-6, 1);
-      float dotNL = clamp(dot(normal, L), 1e-6, 1);
-      float dotNV = clamp(dot(normal, V), 1e-6, 1);
-
-      vec3 intensity = evalDiffuse(dotNL, dotNV, diffuseColor) * emission;  // diffuse
-      intensity += evalGGXReflection(dotNL, dotNV, dotNH, dotVH, roughness, specularColor) * emission;  // specular
-      if (transmissionWeight > 1e-5) {
-        intensity += evalGGXTransmission(normal, L, V, eta, roughness) *
-                     emission * transmissionWeight;
-      }
+      vec3 intensity = catcherBsdf(m, frame, wo, L) * emission;
       resultNoShadow += intensity;
-      if (!shadowRay.shadowed) {
-        result += intensity;
+      if (maxVec3(intensity) > 0.0) {
+        result += intensity * traceShadow(pos, L, dist - 0.001, 0x02u);
       }
     }
   }
   return result;
 }
 
-vec3 tracePointLights(vec3 pos, vec3 normal, vec3 diffuseColor, vec3 specularColor, float roughness, float transmissionWeight, float eta, out vec3 resultNoShadow) {
+vec3 tracePointLights(vec3 pos, OpenPBR m, mat3 frame, vec3 wo, out vec3 resultNoShadow) {
   vec3 result = vec3(0.0);
   resultNoShadow = vec3(0.0);
 
   for (uint i = 0; i < pointLightCount; ++i) {
     PointLight light = pointLights.l[i];
     vec3 emission = light.rgb;
-    vec3 d = light.position - pos;
-    float d2 = max(dot(d, d), 1e-6);
-    vec3 L = normalize(d);
-    vec3 V = normalize(-ray.direction);
-
-    uint flags = gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT | gl_RayFlagsSkipClosestHitShaderEXT;
-
-    shadowRay.shadowed = true;
-    traceRayEXT(tlas,
-                flags,
-                0xff,
-                0,
-                0,
-                1,  // miss index
-                pos,
-                0.001,
-                L,
-                sqrt(d2) - 0.001,
-                1  // payload location
-    );
-    vec3 H = normalize(V + L);
-    float dotNH = clamp(dot(normal, H), 1e-6, 1);
-    float dotVH = clamp(dot(V, H), 1e-6, 1);
-    float dotNL = clamp(dot(normal, L), 1e-6, 1);
-    float dotNV = clamp(dot(normal, V), 1e-6, 1);
-
-    vec3 intensity = evalDiffuse(dotNL, dotNV, diffuseColor) * emission / d2;  // diffuse
-    intensity += evalGGXReflection(dotNL, dotNV, dotNH, dotVH, roughness, specularColor) * emission / d2;  // specular
-    if (transmissionWeight > 1e-5) {
-      intensity += evalGGXTransmission(normal, L, V, eta, roughness) *
-                   emission * transmissionWeight / d2;
+    vec3 target = light.position;
+    vec3 toCenter = target - pos;
+    if (light.radius > 0.0 && dot(toCenter, toCenter) > 1e-12) {
+      vec3 dir = normalize(toCenter);
+      vec3 tangent = abs(dir.z) < 0.999 ? normalize(cross(dir, vec3(0, 0, 1))) : vec3(1, 0, 0);
+      vec3 bitangent = cross(dir, tangent);
+      float r = sqrt(rnd(ray.seed)) * light.radius;
+      float angle = 2.0 * M_PI * rnd(ray.seed);
+      target += r * (cos(angle) * tangent + sin(angle) * bitangent);
     }
+    vec3 d = target - pos;
+    float d2 = max(dot(d, d), 1e-6);
+    float dist = sqrt(d2);
+    vec3 L = d / dist;
+
+    vec3 intensity = catcherBsdf(m, frame, wo, L) * emission / d2;
     resultNoShadow += intensity;
-    if (!shadowRay.shadowed) {
-      result += intensity;
+    if (maxVec3(intensity) > 0.0) {
+      result += intensity * traceShadow(pos, L, dist - 0.001, 0x02u);
     }
   }
   return result;
 }
 
-vec3 traceSpotLights(vec3 pos, vec3 normal, vec3 diffuseColor, vec3 specularColor, float roughness, float transmissionWeight, float eta, out vec3 resultNoShadow) {
+vec3 traceSpotLights(vec3 pos, OpenPBR m, mat3 frame, vec3 wo, out vec3 resultNoShadow) {
   vec3 result = vec3(0.0);
   resultNoShadow = vec3(0.0);
 
@@ -463,23 +207,26 @@ vec3 traceSpotLights(vec3 pos, vec3 normal, vec3 diffuseColor, vec3 specularColo
     SpotLight light = spotLights.l[i];
 
     vec3 emission = light.rgb;
-    vec3 centerDir =  vec3(0.0, 0.0, -1.0) * mat3(light.viewMat);  // model rotation * forward
-
-    vec3 d = light.position - pos;
+    vec3 centerDir = vec3(0.0, 0.0, -1.0) * mat3(light.viewMat);  // model rotation * forward
+    vec3 target = light.position;
+    vec3 toCenter = target - pos;
+    if (light.radius > 0.0 && dot(toCenter, toCenter) > 1e-12) {
+      vec3 dir = normalize(toCenter);
+      vec3 tangent = abs(dir.z) < 0.999 ? normalize(cross(dir, vec3(0, 0, 1))) : vec3(1, 0, 0);
+      vec3 bitangent = cross(dir, tangent);
+      float r = sqrt(rnd(ray.seed)) * light.radius;
+      float angle = 2.0 * M_PI * rnd(ray.seed);
+      target += r * (cos(angle) * tangent + sin(angle) * bitangent);
+    }
+    vec3 d = target - pos;
     float d2 = max(dot(d, d), 1e-6);
-    vec3 L = normalize(d);
-    vec3 V = normalize(-ray.direction);
+    float dist = sqrt(d2);
+    vec3 L = d / dist;
 
-    float cf1 = cos(light.fovInner/2) + 1e-5;
-    float cf2 = cos(light.fovOuter/2);
+    float cf1 = cos(light.fovInner / 2) + 1e-5;
+    float cf2 = cos(light.fovOuter / 2);
 
     float visibility = clamp((dot(-L, centerDir) - cf2) / (cf1 - cf2), 0.0, 1.0);
-
-    vec3 H = normalize(V + L);
-    float dotNH = clamp(dot(normal, H), 1e-6, 1);
-    float dotVH = clamp(dot(V, H), 1e-6, 1);
-    float dotNL = clamp(dot(normal, L), 1e-6, 1);
-    float dotNV = clamp(dot(normal, V), 1e-6, 1);
 
     int texId = light.textureId;
 
@@ -493,32 +240,11 @@ vec3 traceSpotLights(vec3 pos, vec3 normal, vec3 diffuseColor, vec3 specularColo
 
     float maxTexColor = maxVec3(texColor);
 
-    if (visibility > 0.0) {
-      uint flags = gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT | gl_RayFlagsSkipClosestHitShaderEXT;
-      shadowRay.shadowed = true;
-      traceRayEXT(tlas,
-                  flags,
-                  0xff,
-                  0,
-                  0,
-                  1,  // miss index
-                  pos,
-                  0.001,
-                  L,
-                  sqrt(d2) - 0.001,
-                  1  // payload location
-      );
-      if (visibility > 1e-5 && maxTexColor > 1e-5) {
-        vec3 intensity = evalDiffuse(dotNL, dotNV, diffuseColor) * emission / d2 * visibility * texColor;  // diffuse
-        intensity += evalGGXReflection(dotNL, dotNV, dotNH, dotVH, roughness, specularColor) * emission / d2 * visibility * texColor;  // specular
-        if (transmissionWeight > 1e-5) {
-          intensity += evalGGXTransmission(normal, L, V, eta, roughness) * emission *
-                       transmissionWeight * visibility * texColor / d2;
-        }
-        resultNoShadow += intensity;
-        if (!shadowRay.shadowed) {
-          result += intensity;
-        }
+    if (visibility > 1e-5 && maxTexColor > 1e-5) {
+      vec3 intensity = catcherBsdf(m, frame, wo, L) * emission / d2 * visibility * texColor;
+      resultNoShadow += intensity;
+      if (maxVec3(intensity) > 0.0) {
+        result += intensity * traceShadow(pos, L, dist - 0.001, 0x02u);
       }
     }
   }
@@ -528,6 +254,9 @@ vec3 traceSpotLights(vec3 pos, vec3 normal, vec3 diffuseColor, vec3 specularColo
 
 void main() {
   float inDepth = ray.depth;
+  // a hit, whatever the surface's alpha: the catcher below reports a shadowness of 0 on an
+  // unshadowed pixel, and the ray generator still has to know the camera ray reached it
+  ray.hit = 1;
 
   Object obj = objects.o[gl_InstanceID];
 
@@ -569,7 +298,7 @@ void main() {
   vec3 worldPosition = gl_WorldRayOriginEXT + gl_WorldRayDirectionEXT * gl_HitTEXT;
   vec3 worldTangent = normalize(vec3(gl_ObjectToWorldEXT * vec4(tangent, 0.0)));
 
-  bool isInside = gl_HitKindEXT == gl_HitKindBackFacingTriangleEXT;
+  bool isInside = dot(worldGeometricNormal, gl_WorldRayDirectionEXT) > 0.0;
   if (isInside) {
     worldGeometricNormal = -worldGeometricNormal;
     worldShadingNormal = -worldShadingNormal;
@@ -578,103 +307,63 @@ void main() {
     worldShadingNormal = -worldShadingNormal;
   }
 
-  Material mat = materials[nonuniformEXT(materialIndex)].m;
-  TextureIndex ti = textureIndices.t[materialIndex];
-
-  vec3 baseColor = mat.baseColor.rgb;
-  float alpha = mat.baseColor.a;
-  if (ti.diffuse >= 0) {
-    vec4 baseColorAlpha = texture(textures[nonuniformEXT(ti.diffuse)], uv * mat.textureTransforms[0].zw + mat.textureTransforms[0].xy);
-    baseColor *= baseColorAlpha.rgb;
-    alpha *= baseColorAlpha.a;
+  Material mat = materials.m[materialIndex];
+  vec4 base = mat.baseColor;
+  float texelAlpha = 1.0;
+  if (mat.baseColorTexture >= 0) {
+    vec4 texel = texture(textures[nonuniformEXT(mat.baseColorTexture)],
+                         materialUV(mat.textureTransforms[0], uv));
+    base *= texel;
+    texelAlpha = texel.a;
   }
+  vec3 baseColor = base.rgb;
 
   float metallic = mat.metallic;
-  if (ti.metallic >= 0) {
-    metallic = texture(textures[nonuniformEXT(ti.metallic)], uv * mat.textureTransforms[3].zw + mat.textureTransforms[3].xy).x;
+  if (mat.metallicTexture >= 0) {
+    metallic = texture(textures[nonuniformEXT(mat.metallicTexture)],
+                       materialUV(mat.textureTransforms[3], uv)).x;
   }
 
   float roughness = mat.roughness;
-  if (ti.roughness >= 0) {
-    roughness = texture(textures[nonuniformEXT(ti.roughness)], uv * mat.textureTransforms[1].zw + mat.textureTransforms[1].xy).x;
+  if (mat.roughnessTexture >= 0) {
+    roughness = texture(textures[nonuniformEXT(mat.roughnessTexture)],
+                        materialUV(mat.textureTransforms[1], uv)).x;
   }
-  roughness = clamp(roughness, 0.045, 1.0);
 
   vec3 texNormal = vec3(0.0, 0.0, 1.0);
-  if (ti.normal >= 0) {
-    texNormal = normalize(texture(textures[nonuniformEXT(ti.normal)], uv * mat.textureTransforms[2].zw + mat.textureTransforms[2].xy).xyz * 2.0 - 1.0);
+  if (mat.normalTexture >= 0) {
+    texNormal = normalize(texture(textures[nonuniformEXT(mat.normalTexture)],
+                                  materialUV(mat.textureTransforms[2], uv)).xyz * 2.0 - 1.0);
   }
 
-  vec3 emission = mat.emission.rgb;
-  float strength = mat.emission.a;
-  if (ti.emission >= 0) {
-    emission *= texture(textures[nonuniformEXT(ti.emission)], uv * mat.textureTransforms[4].zw + mat.textureTransforms[4].xy).rgb;
-  }
-  emission *= strength;
-
-  float transmission = mat.transmission;
-  if (ti.transmission >= 0) {
-    transmission = texture(textures[nonuniformEXT(ti.transmission)], uv * mat.textureTransforms[5].zw + mat.textureTransforms[5].xy).x;
+  vec3 emission = mat.emissionColor * mat.emissionStrength;
+  if (mat.emissionTexture >= 0) {
+    emission *= texture(textures[nonuniformEXT(mat.emissionTexture)],
+                        materialUV(mat.textureTransforms[4], uv)).rgb;
   }
 
+  float transmission = mat.transmissionWeight;
+  if (mat.transmissionTexture >= 0) {
+    transmission = texture(textures[nonuniformEXT(mat.transmissionTexture)],
+                           materialUV(mat.textureTransforms[5], uv)).x;
+  }
 
-  if (rnd(ray.seed) < obj.transparency) {
+  vec3 absorbed = isInside ? exp(-openpbrAbsorption(mat) * gl_HitTEXT) : vec3(1.0);
+
+  // geometry_opacity and object transparency: the uncovered part lets the ray go straight on
+  float coverage =
+      materialCoverage(mat, texelAlpha) * (1.0 - clamp(obj.transparency, 0.0, 1.0));
+  if (rnd(ray.seed) >= coverage) {
     ray.origin = worldPosition;
-    ray.attenuation = vec3(1.0);
+    ray.attenuation = absorbed;
     ray.normal = worldShadingNormal;
     ray.albedo = baseColor;
     ray.segmentation = obj.segmentation;
     ray.radiance = vec3(0.0);
+    // the ray goes straight on through the uncovered part: this is not a scattering vertex
+    ray.scattered = 0;
     return;
   }
-
-  float specular = max(mat.fresnel, 0.0);
-
-  transmission = clamp(transmission, 0.0, 1.0);
-  transmission = 1.0 - clamp(alpha, 0.0, 1.0) * (1.0 - transmission);
-
-  metallic = clamp(metallic, 0.0, 1.0);
-  float ior = clamp(mat.ior, 1.01, 4.0);
-
-  float diffuseWeight = (1.0 - metallic) * (1.0 - transmission);
-  transmission = (1.0 - metallic) * transmission;
-
-  vec3 specularColor = (specular * 0.08) * (1.0 - metallic) + baseColor * metallic;
-  vec3 diffuseColor = baseColor * diffuseWeight;
-
-  float diffuseProb = maxVec3(diffuseColor);
-  float specularProb = maxVec3(specularColor);
-  float transmissionProb = transmission;
-  float total = diffuseProb + specularProb + transmissionProb;
-
-  if (total > 1e-6) {
-    diffuseProb /= total;
-    specularProb /= total;
-    transmissionProb /= total;
-  } else {
-    diffuseProb = 0.0;
-    specularProb = 0.0;
-    transmissionProb = 0.0;
-  }
-
-  // Keep all valid lobes sufficiently likely to avoid extreme path weights.
-  if (total > 1e-6) {
-    if (diffuseProb > 1e-6) {
-      diffuseProb += 0.1;
-    }
-    if (specularProb > 1e-6) {
-      specularProb += 0.1;
-    }
-    if (transmissionProb > 1e-6) {
-      transmissionProb += 0.1;
-    }
-    total = diffuseProb + specularProb + transmissionProb;
-    diffuseProb /= total;
-    specularProb /= total;
-    transmissionProb /= total;
-  }
-
-  float rand = rnd(ray.seed);
 
   vec3 V = normalize(-ray.direction);
 
@@ -693,78 +382,67 @@ void main() {
     worldShadingNormal = worldGeometricNormal;
   }
   worldTangent -= worldShadingNormal * dot(worldShadingNormal, worldTangent);
+  if (dot(worldTangent, worldTangent) < 1e-6) {
+    vec3 axis = abs(worldShadingNormal.x) < 0.95 ? vec3(1, 0, 0) : vec3(0, 1, 0);
+    worldTangent = cross(axis, worldShadingNormal);
+  }
   worldTangent = normalize(worldTangent);
   worldShadingBitangent = normalize(cross(worldShadingNormal, worldTangent));
   tbn = mat3(worldTangent, worldShadingBitangent, worldShadingNormal);
-  float eta = isInside ? ior : (1.0 / ior);
 
-  vec3 attenuation = vec3(0.0);
-  vec3 L = worldShadingNormal;
-  if (diffuseProb > 1e-5 && rand <= diffuseProb) {
-    sampleDiffuse(ray.seed, tbn, V, diffuseColor, L, attenuation);
-    attenuation = attenuation / diffuseProb;
-  } else if (specularProb > 1e-5 && rand <= diffuseProb + specularProb) {  // specular
-    sampleGGXReflection(ray.seed, tbn, V, roughness, specularColor, L, attenuation);
-    attenuation /= specularProb;
-  } else if (transmissionProb > 1e-5){  // transmission
-    sampleGGXTransmission(ray.seed, tbn, V, eta, roughness, L, attenuation);
-    attenuation *= transmission / transmissionProb * baseColor;
-  }
+  OpenPBR m = openpbrSurface(mat, baseColor, metallic, roughness, transmission, isInside);
+  vec3 wo = V * tbn;
+  wo = normalize(vec3(wo.xy, max(wo.z, 1e-4))); // a normal map can tilt N away from V
+  OpenPBRSample bsdf = openpbrSample(m, wo, vec3(rnd(ray.seed), rnd(ray.seed), rnd(ray.seed)));
+  vec3 L = tbn * bsdf.wi;
+  bool validSample = dot(bsdf.wi, bsdf.wi) > 1e-6 &&
+                     ((dot(worldGeometricNormal, L) > 0.0) != bsdf.transmitted);
+  vec3 attenuation = validSample ? bsdf.weight : vec3(0.0);
 
-  vec3 plNoShadow, dlNoShadow, slNoShadow, alNoShadow, elNoShadow;
+  vec3 plNoShadow, dlNoShadow, slNoShadow, alNoShadow;
+  vec3 elNoShadow = vec3(0.0);
 
-  ray.radiance = emission
-    + tracePointLights(worldPosition, worldShadingNormal, diffuseColor, specularColor, roughness, transmission, eta, plNoShadow)
-    + traceDirectionalLights(worldPosition, worldShadingNormal, diffuseColor, specularColor, roughness, transmission, eta, dlNoShadow)
-    + traceSpotLights(worldPosition, worldShadingNormal, diffuseColor, specularColor, roughness, transmission, eta, slNoShadow)
-    + traceParallelogramLights(worldPosition, worldShadingNormal, diffuseColor, specularColor, roughness, transmission, eta, alNoShadow);
+  ray.radiance = (emission * openpbrEmissionFactor(m, wo.z)
+    + tracePointLights(worldPosition, m, tbn, wo, plNoShadow)
+    + traceDirectionalLights(worldPosition, m, tbn, wo, dlNoShadow)
+    + traceSpotLights(worldPosition, m, tbn, wo, slNoShadow)
+    + traceParallelogramLights(worldPosition, m, tbn, wo, alNoShadow)) * absorbed;
 
-  {
-    uint flags = gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT | gl_RayFlagsSkipClosestHitShaderEXT;
-    shadowRay.shadowed = true;
-    traceRayEXT(tlas,
-                flags,
-                0xff,
-                0,
-                0,
-                1,  // miss index
-                worldPosition,
-                0.001,
-                L,
-                1e4,
-                1  // payload location
-      );
+  ray.origin = worldPosition;
+  ray.direction = validSample ? L : worldGeometricNormal;
+  ray.attenuation = attenuation * absorbed;
+  ray.normal = worldShadingNormal;
+  ray.albedo = baseColor;
+  ray.segmentation = obj.segmentation;
+  ray.scattered = 1;
 
-    if (envmap != 0) {
-      elNoShadow = attenuation * clamp(texture(samplerEnvironment, L.xzy).rgb, vec3(0.0), vec3(100.0));
-    } else {
-      elNoShadow = attenuation * ambientLight;
+  // The catcher catches shadows at the path's first scattering vertex. Pass-throughs of the
+  // uncovered part of a surface do not advance `ray.depth`, so the catcher behind a see-through
+  // plate still arrives at depth 0.
+  if (obj.segmentation.x == 1 && inDepth == 0) {
+    if (validSample && maxVec3(attenuation) > 0.0) {
+      vec3 env = envmap != 0
+                     ? clamp(texture(samplerEnvironment, L.xzy).rgb, vec3(0.0), vec3(100.0))
+                     : ambientLight;
+      elNoShadow = attenuation * env;
+      // Only the primary catcher hit ignores cast_shadow=False objects (mask 0x02).
+      ray.radiance += elNoShadow * traceShadow(worldPosition, L, 1e4, 0x02u) * absorbed;
     }
-
-    if (!shadowRay.shadowed) {
-      ray.radiance += elNoShadow;
-      ray.depth = maxDepth + 1;
-      ray.origin = worldPosition;
-      ray.direction = L;
-      ray.attenuation = attenuation;
-      ray.normal = worldShadingNormal;
-      ray.albedo = baseColor;
-      ray.segmentation = obj.segmentation;
-    } else {
-      ray.origin = worldPosition;
-      ray.direction = L;
-      ray.attenuation = attenuation;
-      ray.normal = worldShadingNormal;
-      ray.albedo = baseColor;
-      ray.segmentation = obj.segmentation;
-    }
-
-    if (obj.segmentation.x == 1 && inDepth == 0) {
-      vec3 radianceNoShadow = plNoShadow + dlNoShadow + slNoShadow + alNoShadow + elNoShadow;
-      float shadowness = 1.0 - (ray.radiance.x + ray.radiance.y + ray.radiance.z + 1e-6) / (radianceNoShadow.x + radianceNoShadow.y + radianceNoShadow.z + 1e-6);
-      ray.radiance = vec3(0.0);
-      ray.alpha = shadowness;
-      ray.depth = maxDepth + 1;
-    }
+    vec3 radianceNoShadow = (plNoShadow + dlNoShadow + slNoShadow + alNoShadow + elNoShadow) * absorbed;
+    float shadowness = 1.0 - (ray.radiance.x + ray.radiance.y + ray.radiance.z + 1e-6) /
+                             (radianceNoShadow.x + radianceNoShadow.y + radianceNoShadow.z + 1e-6);
+    ray.radiance = vec3(0.0);
+    ray.alpha = clamp(shadowness, 0.0, 1.0);
+    // the catcher reports the shadow measure itself: the path ends at its first scattering vertex
+    ray.attenuation = vec3(0.0);
+  } else if (!validSample || maxVec3(attenuation) <= 0.0) {
+    ray.attenuation = vec3(0.0);
+  } else if (uint(inDepth) >= maxDepth) {
+    // the last scattering vertex: the environment its BSDF sample finds is the path's last
+    // contribution, and the scattering count stops the loop after this hit
+    vec3 env = envmap != 0
+                   ? clamp(texture(samplerEnvironment, L.xzy).rgb, vec3(0.0), vec3(100.0))
+                   : ambientLight;
+    ray.radiance += attenuation * env * traceShadow(worldPosition, L, 1e4, 0x01u) * absorbed;
   }
 }

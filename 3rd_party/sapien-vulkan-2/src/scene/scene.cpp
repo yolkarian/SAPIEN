@@ -1,7 +1,9 @@
 #include "svulkan2/scene/scene.h"
 #include "../common/logger.h"
 #include "svulkan2/core/context.h"
+#include "svulkan2/resource/render_target.h"
 #include <algorithm>
+#include <cstring>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -13,6 +15,22 @@ namespace scene {
 namespace {
 std::mutex gSceneDependenciesMutex;
 std::unordered_map<Scene *, std::vector<Scene *>> gSceneDependencies;
+
+// A feature counts as used unless every material leaves it at the value that turns it off, so
+// compiling it out never changes a result (NaN parameters keep it too).
+Scene::RTMaterialFeatures materialFeatures(std::vector<GpuMaterial> const &records) {
+  Scene::RTMaterialFeatures features;
+  for (auto const &record : records) {
+    auto const &p = record.parameters;
+    features.coat |= !(p.coatWeight <= 0.f);
+    features.fuzz |= !(p.fuzzWeight <= 0.f);
+    features.transmission |= !(p.transmissionWeight <= 0.f) ||
+                             record.textures[resource::SVMetallicMaterial::eTransmission] >= 0;
+    features.anisotropy |= !(p.specularAnisotropy <= 0.f);
+    features.emission |= p.emissionStrength != 0.f && p.emissionColor != glm::vec3(0.f);
+  }
+  return features;
+}
 } // namespace
 
 namespace detail {
@@ -62,31 +80,19 @@ void notifySceneVersionChanged(Scene *source, bool renderOnly) {
 }
 } // namespace detail
 
-struct PointLightData {
-  glm::vec4 position;
-  glm::vec4 color;
-};
-
-struct DirectionalLightData {
-  glm::vec3 direction;
-  float softness;
-  glm::vec4 color;
-};
-
-struct SpotLightData {
-  glm::vec4 position;
-  glm::vec4 direction;
-  glm::vec4 color;
-};
-
-struct LightBufferData {
+// Matches GLSL std140 array stride (16-byte aligned struct = 272 bytes) for ShadowBuffer arrays
+// as well as the standalone LightBuffer UBO of shadow passes (first 264 bytes).
+struct alignas(16) LightBufferData {
   glm::mat4 viewMatrix;
   glm::mat4 viewMatrixInverse;
   glm::mat4 projectionMatrix;
   glm::mat4 projectionMatrixInverse;
   int width;
   int height;
+  int padding0{0};
+  int padding1{0};
 };
+static_assert(sizeof(LightBufferData) == 272);
 
 struct ScopedBufferMapping {
   explicit ScopedBufferMapping(core::Buffer &buffer) : buffer(buffer) { buffer.map(); }
@@ -116,6 +122,9 @@ Node &Scene::addNode(Node &parent, Transform const &transform) {
   // will update the current matrix into the previous matrix
   mNodes.back()->setTransform(transform);
   mNodes.back()->updateGlobalModelMatrixRecursive();
+  // the pose comes from the caller after this call, so the first updateModelMatrices() must set
+  // prev = world: the node then reports no motion on its first rendered frame
+  mNodes.back()->initializeWorldModelMatrixOnNextUpdate();
   return *mNodes.back();
 }
 
@@ -138,6 +147,9 @@ Object &Scene::addObject(Node &parent, std::shared_ptr<resource::SVModel> model,
 
   mObjects.back()->setTransform(transform);
   mObjects.back()->updateGlobalModelMatrixRecursive();
+  // the pose comes from the caller after this call, so the first updateModelMatrices() must set
+  // prev = world: the node then reports no motion on its first rendered frame
+  mObjects.back()->initializeWorldModelMatrixOnNextUpdate();
   return result;
 }
 
@@ -153,6 +165,9 @@ Object &Scene::addDeformableObject(std::shared_ptr<resource::SVModel> model) {
 
   mDeformableObjects.back()->setTransform({});
   mDeformableObjects.back()->updateGlobalModelMatrixRecursive();
+  // the pose comes from the caller after this call, so the first updateModelMatrices() must set
+  // prev = world: the node then reports no motion on its first rendered frame
+  mDeformableObjects.back()->initializeWorldModelMatrixOnNextUpdate();
   return result;
 }
 
@@ -174,6 +189,9 @@ LineObject &Scene::addLineObject(Node &parent, std::shared_ptr<resource::SVLineS
 
   mLineObjects.back()->setTransform(transform);
   mLineObjects.back()->updateGlobalModelMatrixRecursive();
+  // the pose comes from the caller after this call, so the first updateModelMatrices() must set
+  // prev = world: the node then reports no motion on its first rendered frame
+  mLineObjects.back()->initializeWorldModelMatrixOnNextUpdate();
   return result;
 }
 
@@ -195,6 +213,9 @@ PointObject &Scene::addPointObject(Node &parent, std::shared_ptr<resource::SVPoi
 
   mPointObjects.back()->setTransform(transform);
   mPointObjects.back()->updateGlobalModelMatrixRecursive();
+  // the pose comes from the caller after this call, so the first updateModelMatrices() must set
+  // prev = world: the node then reports no motion on its first rendered frame
+  mPointObjects.back()->initializeWorldModelMatrixOnNextUpdate();
   return result;
 }
 
@@ -212,6 +233,9 @@ Camera &Scene::addCamera(Node &parent, Transform const &transform) {
 
   mCameras.back()->setTransform(transform);
   mCameras.back()->updateGlobalModelMatrixRecursive();
+  // the pose comes from the caller after this call, so the first updateModelMatrices() must set
+  // prev = world: the node then reports no motion on its first rendered frame
+  mCameras.back()->initializeWorldModelMatrixOnNextUpdate();
   parent.addChild(*mCameras.back());
   return result;
 }
@@ -226,6 +250,7 @@ PointLight &Scene::addPointLight(Node &parent) {
   mPointLights.back()->setScene(this);
   mPointLights.back()->setParent(parent);
   parent.addChild(*mPointLights.back());
+  mPointLights.back()->updateGlobalModelMatrixRecursive();
   return result;
 }
 
@@ -239,6 +264,7 @@ DirectionalLight &Scene::addDirectionalLight(Node &parent) {
   mDirectionalLights.back()->setScene(this);
   mDirectionalLights.back()->setParent(parent);
   parent.addChild(*mDirectionalLights.back());
+  mDirectionalLights.back()->updateGlobalModelMatrixRecursive();
   return result;
 }
 
@@ -252,6 +278,7 @@ SpotLight &Scene::addSpotLight(Node &parent) {
   mSpotLights.back()->setScene(this);
   mSpotLights.back()->setParent(parent);
   parent.addChild(*mSpotLights.back());
+  mSpotLights.back()->updateGlobalModelMatrixRecursive();
   return result;
 }
 
@@ -265,6 +292,7 @@ TexturedLight &Scene::addTexturedLight(Node &parent) {
   mTexturedLights.back()->setScene(this);
   mTexturedLights.back()->setParent(parent);
   parent.addChild(*mTexturedLights.back());
+  mTexturedLights.back()->updateGlobalModelMatrixRecursive();
   return result;
 }
 
@@ -278,6 +306,7 @@ ParallelogramLight &Scene::addParallelogramLight(Node &parent) {
   mParallelogramLights.back()->setScene(this);
   mParallelogramLights.back()->setParent(parent);
   parent.addChild(*mParallelogramLights.back());
+  mParallelogramLights.back()->updateGlobalModelMatrixRecursive();
   return result;
 }
 
@@ -443,6 +472,10 @@ std::vector<ParallelogramLight *> Scene::getParallelogramLights() {
   return result;
 }
 
+bool Scene::isModelMatrixUpdatePending() const {
+  return mRootNode->isSubtreeDirty() || mModelMatricesVersion != mVersion;
+}
+
 void Scene::updateModelMatrices() {
   updateRenderVersion();
   // Recomputing every node costs more than everything else in a frame of a large static
@@ -456,218 +489,328 @@ void Scene::updateModelMatrices() {
   mModelMatricesVersion = mVersion;
 }
 
-void Scene::uploadToDevice(core::Buffer &sceneBuffer, StructDataLayout const &sceneLayout) {
-  auto pointLights = getPointLights();
-  auto directionalLights = getDirectionalLights();
-  auto spotLights = getSpotLights();
-  auto texturedLights = getTexturedLights();
-
-  // Raster shaders bind shadow maps before unshadowed lights. Keep the light
-  // buffers in the same stable order so mixed shadow settings address the
-  // matching light and shadow map.
-  auto shadowsFirst = [](auto const *light) { return light->isShadowEnabled(); };
-  std::stable_partition(pointLights.begin(), pointLights.end(), shadowsFirst);
-  std::stable_partition(directionalLights.begin(), directionalLights.end(), shadowsFirst);
-  std::stable_partition(spotLights.begin(), spotLights.end(), shadowsFirst);
-  std::stable_partition(texturedLights.begin(), texturedLights.end(), shadowsFirst);
-
-  std::vector<PointLightData> pointLightData;
-  std::vector<DirectionalLightData> directionalLightData;
-  std::vector<SpotLightData> spotLightData;
-  std::vector<SpotLightData> texturedLightData;
-  pointLightData.reserve(pointLights.size());
-  directionalLightData.reserve(directionalLights.size());
-  spotLightData.reserve(spotLights.size());
-  texturedLightData.reserve(texturedLights.size());
-  for (auto light : pointLights) {
-    pointLightData.push_back(
-        {.position = light->getTransform().worldModelMatrix * glm::vec4(0, 0, 0, 1),
-         .color = glm::vec4(light->getColor(), 0)});
-  }
-
-  for (auto light : directionalLights) {
-    directionalLightData.push_back(
-        {.direction = glm::vec3(light->getTransform().worldModelMatrix * glm::vec4(0, 0, -1, 0)),
-         .softness = light->getSoftness(),
-         .color = glm::vec4(light->getColor(), 0)});
-  }
-
-  for (auto light : spotLights) {
-    spotLightData.push_back({.position = glm::vec4(light->getPosition(), 1),
-                             .direction = glm::vec4(light->getDirection(), light->getFov()),
-                             .color = glm::vec4(light->getColor(), light->getFovSmall())});
-  }
-
-  for (auto light : texturedLights) {
-    texturedLightData.push_back({.position = glm::vec4(light->getPosition(), 1),
-                                 .direction = glm::vec4(light->getDirection(), light->getFov()),
-                                 .color = glm::vec4(light->getColor(), light->getFovSmall())});
-  }
-
-  ScopedBufferMapping sceneMapping(sceneBuffer);
-  sceneBuffer.upload(&mAmbientLight, 16, sceneLayout.elements.at("ambientLight").offset);
-  // Use the aggregated (virtual getter) counts so a SceneGroup uploads member-scene
-  // lights; the base member vectors are empty for groups.
-  uint32_t numPointLights = pointLights.size();
-  uint32_t numDirectionalLights = directionalLights.size();
-  uint32_t numSpotLights = spotLights.size();
-  uint32_t numTexturedLights = texturedLights.size();
-  uint32_t maxNumPointLights = sceneLayout.elements.at("pointLights").size /
-                               sceneLayout.elements.at("pointLights").member->size;
-  uint32_t maxNumDirectionalLights = sceneLayout.elements.at("directionalLights").size /
-                                     sceneLayout.elements.at("directionalLights").member->size;
-  uint32_t maxNumSpotLights = sceneLayout.elements.at("spotLights").size /
-                              sceneLayout.elements.at("spotLights").member->size;
-  uint32_t maxNumTexturedLights = sceneLayout.elements.at("texturedLights").size /
-                                  sceneLayout.elements.at("texturedLights").member->size;
-
-  if (maxNumPointLights < numPointLights) {
-    logger::warn("The scene contains more point lights than the maximum number of "
-                 "point lights in the shader. Truncated.");
-    numPointLights = maxNumPointLights;
-  }
-  if (maxNumDirectionalLights < numDirectionalLights) {
-    logger::warn("The scene contains more directional lights than the maximum number of "
-                 "directional lights in the shader. Truncated.");
-    numDirectionalLights = maxNumDirectionalLights;
-  }
-  if (maxNumSpotLights < numSpotLights) {
-    logger::warn("The scene contains more spot lights than the maximum number of "
-                 "spot lights in the shader. Truncated.");
-    numSpotLights = maxNumSpotLights;
-  }
-  if (maxNumTexturedLights < numTexturedLights) {
-    logger::warn("The scene contains more textured lights than the maximum number of "
-                 "textured lights in the shader. Truncated.");
-    numTexturedLights = maxNumTexturedLights;
-  }
-
-  sceneBuffer.upload(pointLightData.data(), numPointLights * sizeof(PointLightData),
-                     sceneLayout.elements.at("pointLights").offset);
-  sceneBuffer.upload(directionalLightData.data(),
-                     numDirectionalLights * sizeof(DirectionalLightData),
-                     sceneLayout.elements.at("directionalLights").offset);
-  sceneBuffer.upload(spotLightData.data(), numSpotLights * sizeof(SpotLightData),
-                     sceneLayout.elements.at("spotLights").offset);
-  sceneBuffer.upload(texturedLightData.data(), numTexturedLights * sizeof(SpotLightData),
-                     sceneLayout.elements.at("texturedLights").offset);
+std::shared_ptr<RasterShadowMaps> Scene::getRasterShadowMaps(vk::Format depthFormat) const {
+  auto it = mRasterShadowMaps.find(depthFormat);
+  return it != mRasterShadowMaps.end() ? it->second : nullptr;
 }
 
-void Scene::uploadShadowToDevice(core::Buffer &shadowBuffer,
-                                 std::vector<std::unique_ptr<core::Buffer>> &lightBuffers,
+std::shared_ptr<RasterShadowMaps>
+Scene::getOrCreateRasterShadowMaps(vk::Format depthFormat, size_t lightBufferSize) {
+  std::vector<uint32_t> dirSizes;
+  std::vector<uint32_t> dirCascades;
+  std::vector<uint32_t> ptSizes;
+  std::vector<uint32_t> spSizes;
+  std::vector<uint32_t> texSizes;
+
+  for (auto *l : getDirectionalLights()) {
+    if (l->isShadowEnabled()) {
+      dirSizes.push_back(l->getShadowMapSize());
+      dirCascades.push_back(l->getShadowCascadeCount());
+    }
+  }
+  for (auto *l : getPointLights()) {
+    if (l->isShadowEnabled()) {
+      ptSizes.push_back(l->getShadowMapSize());
+    }
+  }
+  for (auto *l : getSpotLights()) {
+    if (l->isShadowEnabled()) {
+      spSizes.push_back(l->getShadowMapSize());
+    }
+  }
+  for (auto *l : getTexturedLights()) {
+    texSizes.push_back(l->getShadowMapSize());
+  }
+
+  auto it = mRasterShadowMaps.find(depthFormat);
+  if (it != mRasterShadowMaps.end() && it->second &&
+      it->second->matches(depthFormat, lightBufferSize, dirSizes, dirCascades, ptSizes, spSizes,
+                          texSizes)) {
+    return it->second;
+  }
+
+  auto maps = std::make_shared<RasterShadowMaps>();
+  maps->depthFormat = depthFormat;
+  maps->sceneVersion = mVersion;
+  maps->lightBufferSize = lightBufferSize;
+  maps->directionalShadowSizes = std::move(dirSizes);
+  maps->directionalShadowCascades = std::move(dirCascades);
+  maps->pointShadowSizes = std::move(ptSizes);
+  maps->spotShadowSizes = std::move(spSizes);
+  maps->texturedShadowSizes = std::move(texSizes);
+
+  bool hasAnyShadow = !maps->directionalShadowSizes.empty() || !maps->pointShadowSizes.empty() ||
+                      !maps->spotShadowSizes.empty() || !maps->texturedShadowSizes.empty();
+
+  if (hasAnyShadow && mContext->isVulkanAvailable()) {
+    auto pool = mContext->createCommandPool();
+    auto commandBuffer = pool->allocateCommandBuffer();
+    commandBuffer->begin(
+        vk::CommandBufferBeginInfo(vk::CommandBufferUsageFlagBits::eOneTimeSubmit));
+
+    vk::ComponentMapping componentMapping(vk::ComponentSwizzle::eR, vk::ComponentSwizzle::eG,
+                                          vk::ComponentSwizzle::eB, vk::ComponentSwizzle::eA);
+
+    auto makeShadowSampler = [&]() {
+      return mContext->createSampler(vk::SamplerCreateInfo(
+          {}, vk::Filter::eNearest, vk::Filter::eNearest, vk::SamplerMipmapMode::eNearest,
+          vk::SamplerAddressMode::eClampToBorder, vk::SamplerAddressMode::eClampToBorder,
+          vk::SamplerAddressMode::eClampToBorder, 0.f, false, 0.f, false, vk::CompareOp::eNever,
+          0.f, 0.f, vk::BorderColor::eFloatOpaqueWhite));
+    };
+
+    // 1. Directional lights: 2D array with one layer per cascade per shadow-casting light
+    for (size_t lightIdx = 0; lightIdx < maps->directionalShadowSizes.size(); ++lightIdx) {
+      uint32_t size = maps->directionalShadowSizes[lightIdx];
+      uint32_t cascades = maps->directionalShadowCascades[lightIdx];
+      auto image = std::make_shared<core::Image>(
+          *mContext, vk::ImageType::e2D, vk::Extent3D{size, size, 1}, depthFormat,
+          vk::ImageUsageFlagBits::eDepthStencilAttachment | vk::ImageUsageFlagBits::eSampled,
+          VmaMemoryUsage::VMA_MEMORY_USAGE_GPU_ONLY, vk::SampleCountFlagBits::e1, 1, cascades);
+      image->transitionLayout(commandBuffer.get(), vk::ImageLayout::eUndefined,
+                              vk::ImageLayout::eShaderReadOnlyOptimal, {},
+                              vk::AccessFlagBits::eShaderRead,
+                              vk::PipelineStageFlagBits::eBottomOfPipe,
+                              vk::PipelineStageFlagBits::eFragmentShader);
+
+      vk::ImageViewCreateInfo readViewInfo(
+          {}, image->getVulkanImage(), vk::ImageViewType::e2DArray, depthFormat, componentMapping,
+          vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eDepth, 0, 1, 0, cascades));
+      auto readView = mContext->getDevice().createImageViewUnique(readViewInfo);
+      maps->directionalReadTargets.push_back(std::make_shared<resource::SVRenderTarget>(
+          mContext, "DirectionalShadow", size, size, image, std::move(readView),
+          makeShadowSampler()));
+
+      for (uint32_t cascade = 0; cascade < cascades; ++cascade) {
+        vk::ImageViewCreateInfo writeViewInfo(
+            {}, image->getVulkanImage(), vk::ImageViewType::e2D, depthFormat, componentMapping,
+            vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eDepth, 0, 1, cascade, 1));
+        auto writeView = mContext->getDevice().createImageViewUnique(writeViewInfo);
+        maps->allWriteTargets.push_back(std::make_shared<resource::SVRenderTarget>(
+            mContext, "DirectionalShadow", size, size, image, std::move(writeView), vk::Sampler{}));
+        maps->allShadowSizes.push_back(size);
+      }
+    }
+
+    // 2. Point lights: 6-layer cubemap per shadow-casting light
+    for (uint32_t size : maps->pointShadowSizes) {
+      auto image = std::make_shared<core::Image>(
+          *mContext, vk::ImageType::e2D, vk::Extent3D{size, size, 1}, depthFormat,
+          vk::ImageUsageFlagBits::eDepthStencilAttachment | vk::ImageUsageFlagBits::eSampled,
+          VmaMemoryUsage::VMA_MEMORY_USAGE_GPU_ONLY, vk::SampleCountFlagBits::e1, 1, 6,
+          vk::ImageTiling::eOptimal, vk::ImageCreateFlagBits::eCubeCompatible);
+      image->transitionLayout(commandBuffer.get(), vk::ImageLayout::eUndefined,
+                              vk::ImageLayout::eShaderReadOnlyOptimal, {},
+                              vk::AccessFlagBits::eShaderRead,
+                              vk::PipelineStageFlagBits::eBottomOfPipe,
+                              vk::PipelineStageFlagBits::eFragmentShader);
+
+      vk::ImageViewCreateInfo readViewInfo(
+          {}, image->getVulkanImage(), vk::ImageViewType::eCube, depthFormat, componentMapping,
+          vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 6));
+      auto readView = mContext->getDevice().createImageViewUnique(readViewInfo);
+      maps->pointReadTargets.push_back(std::make_shared<resource::SVRenderTarget>(
+          mContext, "PointShadow", size, size, image, std::move(readView), makeShadowSampler()));
+
+      for (uint32_t face = 0; face < 6; ++face) {
+        vk::ImageViewCreateInfo writeViewInfo(
+            {}, image->getVulkanImage(), vk::ImageViewType::e2D, depthFormat, componentMapping,
+            vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eDepth, 0, 1, face, 1));
+        auto writeView = mContext->getDevice().createImageViewUnique(writeViewInfo);
+        maps->allWriteTargets.push_back(std::make_shared<resource::SVRenderTarget>(
+            mContext, "PointShadow", size, size, image, std::move(writeView), vk::Sampler{}));
+        maps->allShadowSizes.push_back(size);
+      }
+    }
+
+    // 3. Spot lights: single 2D depth map per shadow-casting light
+    for (uint32_t size : maps->spotShadowSizes) {
+      auto image = std::make_shared<core::Image>(
+          *mContext, vk::ImageType::e2D, vk::Extent3D{size, size, 1}, depthFormat,
+          vk::ImageUsageFlagBits::eDepthStencilAttachment | vk::ImageUsageFlagBits::eSampled,
+          VmaMemoryUsage::VMA_MEMORY_USAGE_GPU_ONLY, vk::SampleCountFlagBits::e1, 1, 1);
+      image->transitionLayout(commandBuffer.get(), vk::ImageLayout::eUndefined,
+                              vk::ImageLayout::eShaderReadOnlyOptimal, {},
+                              vk::AccessFlagBits::eShaderRead,
+                              vk::PipelineStageFlagBits::eBottomOfPipe,
+                              vk::PipelineStageFlagBits::eFragmentShader);
+
+      vk::ImageViewCreateInfo readViewInfo(
+          {}, image->getVulkanImage(), vk::ImageViewType::e2D, depthFormat, componentMapping,
+          vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1));
+      auto readView = mContext->getDevice().createImageViewUnique(readViewInfo);
+      maps->spotReadTargets.push_back(std::make_shared<resource::SVRenderTarget>(
+          mContext, "SpotShadow", size, size, image, std::move(readView), makeShadowSampler()));
+
+      vk::ImageViewCreateInfo writeViewInfo(
+          {}, image->getVulkanImage(), vk::ImageViewType::e2D, depthFormat, componentMapping,
+          vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1));
+      auto writeView = mContext->getDevice().createImageViewUnique(writeViewInfo);
+      maps->allWriteTargets.push_back(std::make_shared<resource::SVRenderTarget>(
+          mContext, "SpotShadow", size, size, image, std::move(writeView), vk::Sampler{}));
+      maps->allShadowSizes.push_back(size);
+    }
+
+    // 4. Textured lights: single 2D depth map per textured light
+    for (uint32_t size : maps->texturedShadowSizes) {
+      auto image = std::make_shared<core::Image>(
+          *mContext, vk::ImageType::e2D, vk::Extent3D{size, size, 1}, depthFormat,
+          vk::ImageUsageFlagBits::eDepthStencilAttachment | vk::ImageUsageFlagBits::eSampled,
+          VmaMemoryUsage::VMA_MEMORY_USAGE_GPU_ONLY, vk::SampleCountFlagBits::e1, 1, 1);
+      image->transitionLayout(commandBuffer.get(), vk::ImageLayout::eUndefined,
+                              vk::ImageLayout::eShaderReadOnlyOptimal, {},
+                              vk::AccessFlagBits::eShaderRead,
+                              vk::PipelineStageFlagBits::eBottomOfPipe,
+                              vk::PipelineStageFlagBits::eFragmentShader);
+
+      vk::ImageViewCreateInfo readViewInfo(
+          {}, image->getVulkanImage(), vk::ImageViewType::e2D, depthFormat, componentMapping,
+          vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1));
+      auto readView = mContext->getDevice().createImageViewUnique(readViewInfo);
+      maps->texturedReadTargets.push_back(std::make_shared<resource::SVRenderTarget>(
+          mContext, "TexturedLightShadow", size, size, image, std::move(readView),
+          makeShadowSampler()));
+
+      vk::ImageViewCreateInfo writeViewInfo(
+          {}, image->getVulkanImage(), vk::ImageViewType::e2D, depthFormat, componentMapping,
+          vk::ImageSubresourceRange(vk::ImageAspectFlagBits::eDepth, 0, 1, 0, 1));
+      auto writeView = mContext->getDevice().createImageViewUnique(writeViewInfo);
+      maps->allWriteTargets.push_back(std::make_shared<resource::SVRenderTarget>(
+          mContext, "TexturedLightShadow", size, size, image, std::move(writeView),
+          vk::Sampler{}));
+      maps->allShadowSizes.push_back(size);
+    }
+
+    commandBuffer->end();
+    mContext->getQueue().submitAndWait(commandBuffer.get());
+
+    size_t const allocSize = std::max(lightBufferSize, sizeof(LightBufferData));
+    maps->lightBuffers.reserve(maps->allWriteTargets.size());
+    for (size_t i = 0; i < maps->allWriteTargets.size(); ++i) {
+      maps->lightBuffers.push_back(core::Buffer::CreateUniform(*mContext, allocSize));
+    }
+  }
+
+  mRasterShadowMaps[depthFormat] = maps;
+  return maps;
+}
+
+void Scene::uploadShadowToDevice(core::Buffer &shadowBuffer, RasterShadowMaps &shadowMaps,
                                  StructDataLayout const &shadowLayout) {
+  constexpr uint32_t kCascades = DirectionalLight::kMaxShadowCascadeCount;
 
   uint32_t maxNumDirectionalLightShadows =
-      shadowLayout.elements.at("directionalLightBuffers").size /
-      shadowLayout.elements.at("directionalLightBuffers").member->size;
-  uint32_t maxNumPointLightShadows = shadowLayout.elements.at("pointLightBuffers").size /
-                                     shadowLayout.elements.at("pointLightBuffers").member->size /
-                                     6;
-  uint32_t maxNumSpotLightShadows = shadowLayout.elements.at("spotLightBuffers").size /
-                                    shadowLayout.elements.at("spotLightBuffers").member->size;
+      shadowLayout.elements.at("directionalLightBuffers").array.at(0) / kCascades;
+  uint32_t maxNumPointLightShadows =
+      shadowLayout.elements.at("pointLightBuffers").array.at(0) / 6;
+  uint32_t maxNumSpotLightShadows =
+      shadowLayout.elements.at("spotLightBuffers").array.at(0);
   uint32_t maxNumTexturedLightShadows =
-      shadowLayout.elements.at("texturedLightBuffers").size /
-      shadowLayout.elements.at("texturedLightBuffers").member->size;
+      shadowLayout.elements.at("texturedLightBuffers").array.at(0);
 
   ScopedBufferMapping shadowMapping(shadowBuffer);
 
-  uint32_t lightBufferIndex = 0;
+  std::vector<LightBufferData> allLightData;
+  allLightData.reserve(shadowMaps.lightBuffers.size());
+
   {
     std::vector<LightBufferData> directionalLightShadowData;
     uint32_t numDirectionalLightShadows = 0;
     for (auto &l : getDirectionalLights()) {
-      if (l->isShadowEnabled()) {
-        if (numDirectionalLightShadows >= maxNumDirectionalLightShadows) {
-          throw std::runtime_error("The scene contains too many directional "
-                                   "lights that cast shadows.");
-          break;
-        }
-        numDirectionalLightShadows++;
+      if (!l->isShadowEnabled()) {
+        continue;
+      }
+      if (numDirectionalLightShadows >= maxNumDirectionalLightShadows) {
+        throw std::runtime_error("The scene contains too many directional "
+                                 "lights that cast shadows.");
+      }
+      numDirectionalLightShadows++;
 
-        auto modelMat = l->getTransform().worldModelMatrix;
-        auto projMat = l->getShadowProjectionMatrix();
-        directionalLightShadowData.push_back({.viewMatrix = glm::affineInverse(modelMat),
-                                              .viewMatrixInverse = modelMat,
-                                              .projectionMatrix = projMat,
-                                              .projectionMatrixInverse = glm::inverse(projMat),
-                                              .width = static_cast<int>(l->getShadowMapSize()),
-                                              .height = static_cast<int>(l->getShadowMapSize())});
-        lightBuffers[lightBufferIndex++]->upload(&directionalLightShadowData.back(),
-                                                 sizeof(LightBufferData));
-      } else {
-        break;
+      // the light's buffers start at kCascades * its index; the slots past its cascade count
+      // stay unused, and shaders read the count from the shadow map's layer count
+      size_t base = directionalLightShadowData.size();
+      directionalLightShadowData.resize(base + kCascades);
+      auto modelMat = l->getTransform().worldModelMatrix;
+      auto viewMat = glm::affineInverse(modelMat);
+      auto projMats = l->getShadowProjectionMatrices();
+      for (uint32_t c = 0; c < l->getShadowCascadeCount(); ++c) {
+        directionalLightShadowData[base + c] = {
+            .viewMatrix = viewMat,
+            .viewMatrixInverse = modelMat,
+            .projectionMatrix = projMats[c],
+            .projectionMatrixInverse = glm::inverse(projMats[c]),
+            .width = static_cast<int>(l->getShadowMapSize()),
+            .height = static_cast<int>(l->getShadowMapSize())};
+        allLightData.push_back(directionalLightShadowData[base + c]);
       }
     }
-    shadowBuffer.upload(directionalLightShadowData.data(),
-                        directionalLightShadowData.size() * sizeof(LightBufferData),
-                        shadowLayout.elements.at("directionalLightBuffers").offset);
+    if (!directionalLightShadowData.empty()) {
+      shadowBuffer.upload(directionalLightShadowData.data(),
+                          directionalLightShadowData.size() * sizeof(LightBufferData),
+                          shadowLayout.elements.at("directionalLightBuffers").offset);
+    }
   }
 
   {
     std::vector<LightBufferData> pointLightShadowData;
     uint32_t numPointLightShadows = 0;
     for (auto &l : getPointLights()) {
-      if (l->isShadowEnabled()) {
-        if (numPointLightShadows >= maxNumPointLightShadows) {
-          throw std::runtime_error("The scene contains too many point "
-                                   "lights that cast shadows.");
-          // log::warn(
-          //     "The scene contains too many point lights that cast shadows. "
-          //     "Truncated.");
-          break;
-        }
-        numPointLightShadows++;
-        auto modelMats =
-            PointLight::getModelMatrices(glm::vec3(l->getTransform().worldModelMatrix[3]));
-        auto projMat = l->getShadowProjectionMatrix();
-        for (uint32_t i = 0; i < 6; ++i) {
-          pointLightShadowData.push_back({.viewMatrix = glm::affineInverse(modelMats[i]),
-                                          .viewMatrixInverse = modelMats[i],
-                                          .projectionMatrix = projMat,
-                                          .projectionMatrixInverse = glm::inverse(projMat),
-                                          .width = static_cast<int>(l->getShadowMapSize()),
-                                          .height = static_cast<int>(l->getShadowMapSize())});
-          lightBuffers[lightBufferIndex++]->upload(&pointLightShadowData.back(),
-                                                   sizeof(LightBufferData));
-        }
-      } else {
-        break;
+      if (!l->isShadowEnabled()) {
+        continue;
+      }
+      if (numPointLightShadows >= maxNumPointLightShadows) {
+        throw std::runtime_error("The scene contains too many point "
+                                 "lights that cast shadows.");
+      }
+      numPointLightShadows++;
+      auto modelMats =
+          PointLight::getModelMatrices(glm::vec3(l->getTransform().worldModelMatrix[3]));
+      auto projMat = l->getShadowProjectionMatrix();
+      for (uint32_t i = 0; i < 6; ++i) {
+        pointLightShadowData.push_back({.viewMatrix = glm::affineInverse(modelMats[i]),
+                                        .viewMatrixInverse = modelMats[i],
+                                        .projectionMatrix = projMat,
+                                        .projectionMatrixInverse = glm::inverse(projMat),
+                                        .width = static_cast<int>(l->getShadowMapSize()),
+                                        .height = static_cast<int>(l->getShadowMapSize())});
+        allLightData.push_back(pointLightShadowData.back());
       }
     }
-    shadowBuffer.upload(pointLightShadowData.data(),
-                        pointLightShadowData.size() * sizeof(LightBufferData),
-                        shadowLayout.elements.at("pointLightBuffers").offset);
+    if (!pointLightShadowData.empty()) {
+      shadowBuffer.upload(pointLightShadowData.data(),
+                          pointLightShadowData.size() * sizeof(LightBufferData),
+                          shadowLayout.elements.at("pointLightBuffers").offset);
+    }
   }
 
   {
     std::vector<LightBufferData> spotLightShadowData;
     uint32_t numSpotLightShadows = 0;
     for (auto &l : getSpotLights()) {
-      if (l->isShadowEnabled()) {
-        if (numSpotLightShadows >= maxNumSpotLightShadows) {
-          throw std::runtime_error("The scene contains too many spot "
-                                   "lights that cast shadows.");
-          break;
-        }
-        numSpotLightShadows++;
-
-        auto modelMat = l->getTransform().worldModelMatrix;
-        auto projMat = l->getShadowProjectionMatrix();
-        spotLightShadowData.push_back({.viewMatrix = glm::affineInverse(modelMat),
-                                       .viewMatrixInverse = modelMat,
-                                       .projectionMatrix = projMat,
-                                       .projectionMatrixInverse = glm::inverse(projMat),
-                                       .width = static_cast<int>(l->getShadowMapSize()),
-                                       .height = static_cast<int>(l->getShadowMapSize())});
-        lightBuffers[lightBufferIndex++]->upload(&spotLightShadowData.back(),
-                                                 sizeof(LightBufferData));
-      } else {
-        break;
+      if (!l->isShadowEnabled()) {
+        continue;
       }
+      if (numSpotLightShadows >= maxNumSpotLightShadows) {
+        throw std::runtime_error("The scene contains too many spot "
+                                 "lights that cast shadows.");
+      }
+      numSpotLightShadows++;
+
+      auto modelMat = l->getTransform().worldModelMatrix;
+      auto projMat = l->getShadowProjectionMatrix();
+      spotLightShadowData.push_back({.viewMatrix = glm::affineInverse(modelMat),
+                                     .viewMatrixInverse = modelMat,
+                                     .projectionMatrix = projMat,
+                                     .projectionMatrixInverse = glm::inverse(projMat),
+                                     .width = static_cast<int>(l->getShadowMapSize()),
+                                     .height = static_cast<int>(l->getShadowMapSize())});
+      allLightData.push_back(spotLightShadowData.back());
     }
-    shadowBuffer.upload(spotLightShadowData.data(),
-                        spotLightShadowData.size() * sizeof(LightBufferData),
-                        shadowLayout.elements.at("spotLightBuffers").offset);
+    if (!spotLightShadowData.empty()) {
+      shadowBuffer.upload(spotLightShadowData.data(),
+                          spotLightShadowData.size() * sizeof(LightBufferData),
+                          shadowLayout.elements.at("spotLightBuffers").offset);
+    }
   }
 
   {
@@ -687,13 +830,40 @@ void Scene::uploadShadowToDevice(core::Buffer &shadowBuffer,
                                          .projectionMatrixInverse = glm::inverse(projMat),
                                          .width = static_cast<int>(l->getShadowMapSize()),
                                          .height = static_cast<int>(l->getShadowMapSize())});
-      lightBuffers[lightBufferIndex++]->upload(&texturedLightShadowData.back(),
-                                               sizeof(LightBufferData));
+      allLightData.push_back(texturedLightShadowData.back());
     }
-    shadowBuffer.upload(texturedLightShadowData.data(),
-                        texturedLightShadowData.size() * sizeof(LightBufferData),
-                        shadowLayout.elements.at("texturedLightBuffers").offset);
+    if (!texturedLightShadowData.empty()) {
+      shadowBuffer.upload(texturedLightShadowData.data(),
+                          texturedLightShadowData.size() * sizeof(LightBufferData),
+                          shadowLayout.elements.at("texturedLightBuffers").offset);
+    }
   }
+
+  // Upload shared per-view LightBuffers only when the packed shadow matrices actually changed,
+  // so multiple cameras uploading on the same frame do not invalidate already-rendered shadows.
+  size_t const totalBytes = allLightData.size() * sizeof(LightBufferData);
+  bool changed = shadowMaps.lastLightBufferBytes.size() != totalBytes ||
+                 (totalBytes > 0 && std::memcmp(shadowMaps.lastLightBufferBytes.data(),
+                                                allLightData.data(), totalBytes) != 0);
+  if (changed) {
+    // The buffers are host-visible and written by memcpy: another camera's queued shadow pass
+    // may still read them. Raster renderers do not register an access fence, so wait for the
+    // queue rather than letting the write race those reads.
+    mContext->getQueue().waitIdle();
+    for (size_t i = 0; i < allLightData.size() && i < shadowMaps.lightBuffers.size(); ++i) {
+      shadowMaps.lightBuffers[i]->upload(&allLightData[i], sizeof(LightBufferData));
+    }
+    shadowMaps.lastLightBufferBytes.resize(totalBytes);
+    if (totalBytes > 0) {
+      std::memcpy(shadowMaps.lastLightBufferBytes.data(), allLightData.data(), totalBytes);
+    }
+    markShadowsDirty();
+  }
+}
+
+void Scene::markShadowsDirty() {
+  mShadowEpoch++;
+  detail::notifySceneVersionChanged(this, true);
 }
 
 void Scene::reorderLights() {
@@ -709,11 +879,13 @@ void Scene::reorderLights() {
 void Scene::updateVersion() {
   mVersion++;
   mRenderVersion++;
+  mShadowEpoch++;
   detail::notifySceneVersionChanged(this, false);
 }
 
 void Scene::updateRenderVersion() {
   mRenderVersion++;
+  mShadowEpoch++;
   detail::notifySceneVersionChanged(this, true);
 }
 
@@ -796,7 +968,7 @@ void Scene::uploadObjectTransforms() {
   auto pointObjects = getPointObjects();
 
   size_t totalSize{0};
-  uint8_t *buffer = reinterpret_cast<uint8_t *>(mTransformBufferCpu->map());
+  uint8_t *buffer = mapTransformStaging();
   size_t step = getGpuTransformBufferSize();
   for (auto obj : objects) {
     auto mat = obj->getTransform().worldModelMatrix;
@@ -813,45 +985,45 @@ void Scene::uploadObjectTransforms() {
     std::memcpy(buffer + totalSize, &mat, sizeof(glm::mat4));
     totalSize += step;
   }
-  mTransformBufferCpu->unmap();
+  submitTransformUpload(totalSize);
+  mTransformBufferRenderVersion = mRenderVersion;
+}
 
-  // rendering empty scene
-  if (totalSize == 0) {
-    return;
-  }
-
+uint8_t *Scene::mapTransformStaging() {
+  auto device = mContext->getDevice();
   if (!mTransformUpdateCommandBuffer) {
     mTransformUpdateCommandBuffer = getCommandPool().allocateCommandBuffer();
+    mTransformUpdateFence = device.createFenceUnique({vk::FenceCreateFlagBits::eSignaled});
   }
-
-  mTransformUpdateCommandBuffer->reset();
-  mTransformUpdateCommandBuffer->begin({vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
-  {
-    // make sure transfer happens after previous reads
-    mTransformUpdateCommandBuffer->pipelineBarrier(
-        vk::PipelineStageFlagBits::eVertexShader | vk::PipelineStageFlagBits::eFragmentShader,
-        vk::PipelineStageFlagBits::eTransfer, {}, {}, {}, {});
+  if (device.waitForFences(mTransformUpdateFence.get(), VK_TRUE, UINT64_MAX) !=
+      vk::Result::eSuccess) {
+    throw std::runtime_error("failed to wait for the previous object transform upload");
   }
+  return reinterpret_cast<uint8_t *>(mTransformBufferCpu->map());
+}
 
-  vk::BufferCopy region(0, 0, totalSize);
-  mTransformUpdateCommandBuffer->copyBuffer(mTransformBufferCpu->getVulkanBuffer(),
-                                            mTransformBuffer->getVulkanBuffer(), region);
-  {
-    // wait for transfer write to be available, make visible to shader read
-    vk::MemoryBarrier barrier(vk::AccessFlagBits::eTransferWrite, vk::AccessFlagBits::eShaderRead);
-
-    // TODO: more shader stages required?
-    mTransformUpdateCommandBuffer->pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
-                                                   vk::PipelineStageFlagBits::eVertexShader |
-                                                       vk::PipelineStageFlagBits::eFragmentShader,
-                                                   {}, barrier, {}, {});
+void Scene::submitTransformUpload(size_t size) {
+  mTransformBufferCpu->unmap();
+  if (size == 0) {
+    return;
   }
-
-  mTransformUpdateCommandBuffer->end();
-
-  mContext->getQueue().submit(mTransformUpdateCommandBuffer.get(), {});
-
-  mTransformBufferRenderVersion = mRenderVersion;
+  auto &cb = mTransformUpdateCommandBuffer;
+  cb->reset();
+  cb->begin({vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+  // the copy overwrites transforms that earlier draws may still read
+  cb->pipelineBarrier(vk::PipelineStageFlagBits::eVertexShader |
+                          vk::PipelineStageFlagBits::eFragmentShader,
+                      vk::PipelineStageFlagBits::eTransfer, {}, {}, {}, {});
+  cb->copyBuffer(mTransformBufferCpu->getVulkanBuffer(), mTransformBuffer->getVulkanBuffer(),
+                 vk::BufferCopy(0, 0, size));
+  vk::MemoryBarrier barrier(vk::AccessFlagBits::eTransferWrite, vk::AccessFlagBits::eShaderRead);
+  cb->pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                      vk::PipelineStageFlagBits::eVertexShader |
+                          vk::PipelineStageFlagBits::eFragmentShader,
+                      {}, barrier, {}, {});
+  cb->end();
+  mContext->getDevice().resetFences(mTransformUpdateFence.get());
+  mContext->getQueue().submit(cb.get(), mTransformUpdateFence.get());
 }
 
 core::CommandPool &Scene::getCommandPool() {
@@ -900,8 +1072,10 @@ core::TLAS *Scene::createTLAS(bool externalInstanceBuffer) {
     static_assert(sizeof(mat) == sizeof(float) * 12);
     std::memcpy(&mat.matrix[0][0], &modelTranspose, sizeof(mat));
 
+    // Instance mask bit 0: primary/path visibility; bit 1: shadow casting.
+    uint32_t mask = obj->getCastShadow() ? 0x03u : 0x01u;
     vk::AccelerationStructureInstanceKHR inst(
-        mat, instanceIndex, 0xff, 0, vk::GeometryInstanceFlagBitsKHR::eTriangleFacingCullDisable,
+        mat, instanceIndex, mask, 0, vk::GeometryInstanceFlagBitsKHR::eTriangleFacingCullDisable,
         obj->getModel()->getBLAS(*mContext)->getAddress());
 
     instanceIndex += obj->getModel()->getShapes().size();
@@ -916,7 +1090,7 @@ core::TLAS *Scene::createTLAS(bool externalInstanceBuffer) {
     std::memcpy(&mat.matrix[0][0], &modelTranspose, sizeof(mat));
 
     vk::AccelerationStructureInstanceKHR inst(
-        mat, instanceIndex, 0xff, 1, {}, obj->getPointSet()->getBLAS(*mContext)->getAddress());
+        mat, instanceIndex, 0x03u, 1, {}, obj->getPointSet()->getBLAS(*mContext)->getAddress());
     instanceIndex++;
     instances.push_back(inst);
   }
@@ -976,13 +1150,149 @@ void Scene::buildAccelerationStructuresLocked(
   }
 }
 
+bool Scene::recordPrevTLASSnapshot(vk::CommandBuffer commandBuffer) {
+  std::lock_guard lock(mRTResourcesLock);
+  return recordPrevTLASSnapshotLocked(commandBuffer);
+}
+
+void Scene::recordPrevRowCopyLocked(void const *rows, vk::DeviceSize bytes) {
+  if (!mLastTLASInstanceBuffer) {
+    throw std::runtime_error("recordPrevRowCopyLocked failed: no TLAS instance rows");
+  }
+  bytes = std::min(bytes, mLastTLASInstanceBuffer->getSize());
+  // a topology change replaces mLastTLASInstanceBuffer with more rows; the staging buffer must
+  // grow with it, and only once updateTLAS() waited for the submission that read the old one
+  if (!mPrevTLASRowStagingBuffer || mPrevTLASRowStagingBuffer->getSize() < bytes) {
+    mPrevTLASRowStagingBuffer =
+        core::Buffer::Create(*mContext, bytes, vk::BufferUsageFlagBits::eTransferSrc,
+                             VMA_MEMORY_USAGE_CPU_ONLY);
+  }
+  mPrevTLASRowStagingBuffer->upload(rows, bytes);
+  vk::MemoryBarrier toTransfer(vk::AccessFlagBits::eHostWrite, vk::AccessFlagBits::eTransferRead);
+  mASUpdateCommandBuffer->pipelineBarrier(vk::PipelineStageFlagBits::eHost,
+                                         vk::PipelineStageFlagBits::eTransfer, {}, toTransfer,
+                                         {}, {});
+  mASUpdateCommandBuffer->copyBuffer(mPrevTLASRowStagingBuffer->getVulkanBuffer(),
+                                     mLastTLASInstanceBuffer->getVulkanBuffer(),
+                                     vk::BufferCopy(0, 0, bytes));
+}
+
+bool Scene::recordPrevTLASSnapshotLocked(vk::CommandBuffer commandBuffer) {
+  if (!mPrevTLASInstanceBuffer || !mLastTLASInstanceBuffer || !mTLAS) {
+    return false;
+  }
+  // One snapshot per render version: every camera of the scene and every repeated render call
+  // in one step must see the same previous-frame transforms.
+  if (mTLASSnapshotRenderVersion == mRenderVersion) {
+    return false;
+  }
+  vk::DeviceSize size =
+      std::min(mPrevTLASInstanceBuffer->getSize(), mLastTLASInstanceBuffer->getSize());
+  if (size == 0) {
+    return false;
+  }
+
+  // the instance rows were written by the host (CPU transforms), by CUDA (external transforms),
+  // by the transfer that uploaded them, by the compute shader of the staged Viewer transport, or
+  // read by the refit, and the two snapshot buffers by the previous frame
+  vk::MemoryBarrier toTransfer(vk::AccessFlagBits::eHostWrite | vk::AccessFlagBits::eMemoryWrite |
+                                   vk::AccessFlagBits::eTransferWrite |
+                                   vk::AccessFlagBits::eShaderWrite |
+                                   vk::AccessFlagBits::eShaderRead,
+                               vk::AccessFlagBits::eTransferRead |
+                                   vk::AccessFlagBits::eTransferWrite);
+  commandBuffer.pipelineBarrier(vk::PipelineStageFlagBits::eAllCommands,
+                                vk::PipelineStageFlagBits::eTransfer, {}, toTransfer, {}, {});
+  vk::MemoryBarrier betweenCopies(vk::AccessFlagBits::eTransferRead |
+                                      vk::AccessFlagBits::eTransferWrite,
+                                  vk::AccessFlagBits::eTransferRead |
+                                      vk::AccessFlagBits::eTransferWrite);
+
+  // The first rendered frame after the tables were built has no predecessor: Last takes the rows
+  // of this version too, so that frame reports no object motion whatever wrote the instance
+  // buffer (the CPU state at gpu_init() or CUDA) before it.
+  if (!mTLASSnapshotInitialized) {
+    commandBuffer.copyBuffer(mTLAS->getInstanceBuffer().getVulkanBuffer(),
+                             mLastTLASInstanceBuffer->getVulkanBuffer(),
+                             vk::BufferCopy(0, 0, size));
+    commandBuffer.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                                  vk::PipelineStageFlagBits::eTransfer, {}, betweenCopies, {},
+                                  {});
+  }
+
+  commandBuffer.copyBuffer(mLastTLASInstanceBuffer->getVulkanBuffer(),
+                           mPrevTLASInstanceBuffer->getVulkanBuffer(),
+                           vk::BufferCopy(0, 0, size));
+  // Last already holds the previous render version's rows when the last transform update wrote
+  // them from the host, in lockstep with the camera history. Every other writer put the current
+  // rows of this version into the instance buffer itself -- a compute shader such as the staged
+  // Viewer transport, or CUDA overwriting the rows of the direct one -- so the snapshot copies
+  // those rows into Last and the next frame reports the motion since this one.
+  if (!mTLASRowsHostWritten) {
+    // the next copy overwrites what the one above just read
+    commandBuffer.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                                  vk::PipelineStageFlagBits::eTransfer, {}, betweenCopies, {},
+                                  {});
+    commandBuffer.copyBuffer(mTLAS->getInstanceBuffer().getVulkanBuffer(),
+                             mLastTLASInstanceBuffer->getVulkanBuffer(),
+                             vk::BufferCopy(0, 0, size));
+  }
+
+  // the ray tracing shaders read PrevTlasInstances
+  vk::MemoryBarrier toShader(vk::AccessFlagBits::eTransferWrite,
+                             vk::AccessFlagBits::eShaderRead);
+  commandBuffer.pipelineBarrier(vk::PipelineStageFlagBits::eTransfer,
+                                vk::PipelineStageFlagBits::eRayTracingShaderKHR, {}, toShader,
+                                {}, {});
+
+  mTLASSnapshotInitialized = true;
+  mTLASSnapshotRenderVersion = mRenderVersion;
+  return true;
+}
+
+void Scene::submitPrevTLASSnapshot() {
+  std::lock_guard lock(mRTResourcesLock);
+  auto device = mContext->getDevice();
+  if (!mPrevTLASSnapshotCommandBuffer) {
+    mPrevTLASSnapshotCommandBuffer = getCommandPool().allocateCommandBuffer();
+    mPrevTLASSnapshotFence = device.createFenceUnique({vk::FenceCreateFlagBits::eSignaled});
+  }
+  // the previous snapshot is a few copies that finished long ago; its buffer is reused
+  if (device.waitForFences(mPrevTLASSnapshotFence.get(), VK_TRUE, UINT64_MAX) !=
+      vk::Result::eSuccess) {
+    throw std::runtime_error("failed to wait for the previous TLAS instance snapshot");
+  }
+  mPrevTLASSnapshotCommandBuffer->reset();
+  mPrevTLASSnapshotCommandBuffer->begin({vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
+  bool recorded = recordPrevTLASSnapshotLocked(mPrevTLASSnapshotCommandBuffer.get());
+  mPrevTLASSnapshotCommandBuffer->end();
+  if (recorded) {
+    device.resetFences(mPrevTLASSnapshotFence.get());
+    mContext->getQueue().submit(mPrevTLASSnapshotCommandBuffer.get(),
+                                mPrevTLASSnapshotFence.get());
+  }
+}
+
 void Scene::updateTLAS(bool useDeviceTransforms) {
+  auto device = mContext->getDevice();
   if (!mASUpdateCommandBuffer) {
     mASUpdateCommandBuffer = getCommandPool().allocateCommandBuffer();
+    mASUpdateFence = device.createFenceUnique({vk::FenceCreateFlagBits::eSignaled});
+  }
+  // Resetting the command buffer, re-recording it, and refilling the previous-row staging buffer
+  // are only safe once the submission that read them has finished.
+  if (device.waitForFences(mASUpdateFence.get(), VK_TRUE, UINT64_MAX) != vk::Result::eSuccess) {
+    throw std::runtime_error("failed to wait for the previous acceleration structure update");
   }
   mASUpdateCommandBuffer->reset();
   mASUpdateCommandBuffer->begin({vk::CommandBufferUsageFlagBits::eOneTimeSubmit});
   recordDynamicBLASUpdates(mASUpdateCommandBuffer.get());
+  // Last takes the previous version's rows only when this update wrote the instance rows from the
+  // host, which is true for a CPU-owned, non-external instance buffer alone. Device transforms
+  // refit from rows another writer fills, and an external buffer's rows are overwritten by CUDA
+  // after this submission; either way the render-step snapshot is what moves those rows into
+  // Last, after that writer ran.
+  mTLASRowsHostWritten = !useDeviceTransforms && !mTLAS->isInstanceBufferExternal();
   if (useDeviceTransforms) {
     mTLAS->recordUpdate(mASUpdateCommandBuffer.get());
   } else {
@@ -1007,9 +1317,39 @@ void Scene::updateTLAS(bool useDeviceTransforms) {
     }
 
     mTLAS->recordUpdate(mASUpdateCommandBuffer.get(), transforms);
+
+    // MotionVector's previous frame is the previous scene render version. The rows of this
+    // version are recorded above, so the previous version's rows are the nodes' previous world
+    // matrices. They go into Last, which the render-step snapshot rotates into Prev: the object
+    // history then advances in the same step as the camera's, so a render after an idle
+    // update_render() reports no motion and an object moved without a render still reports its
+    // displacement on the next one.
+    if (mTLASRowsHostWritten && mLastTLASInstanceBuffer && mPrevTLASInstanceBuffer) {
+      auto rows = mTLAS->getInstances();
+      size_t index = 0;
+      auto writeRow = [&](scene::Node const *node) {
+        if (index >= rows.size()) {
+          return;
+        }
+        glm::mat4 modelTranspose = glm::transpose(node->getTransform().prevWorldModelMatrix);
+        std::memcpy(&rows[index].transform.matrix[0][0], &modelTranspose, sizeof(float) * 12);
+        ++index;
+      };
+      for (auto obj : objects) {
+        writeRow(obj);
+      }
+      for (auto obj : pointObjects) {
+        writeRow(obj);
+      }
+      vk::DeviceSize bytes = rows.size() * sizeof(rows[0]);
+      if (bytes) {
+        recordPrevRowCopyLocked(rows.data(), bytes);
+      }
+    }
   }
   mASUpdateCommandBuffer->end();
-  mContext->getQueue().submit(mASUpdateCommandBuffer.get(), {});
+  device.resetFences(mASUpdateFence.get());
+  mContext->getQueue().submit(mASUpdateCommandBuffer.get(), mASUpdateFence.get());
 }
 
 bool Scene::recordBLASRefits(vk::CommandBuffer commandBuffer) {
@@ -1036,32 +1376,19 @@ bool Scene::recordDynamicBLASUpdates(vk::CommandBuffer commandBuffer) {
   return !mDeformableObjects.empty() || !pointObjects.empty();
 }
 
-void Scene::createRTStorageBuffers(StructDataLayout const &materialBufferLayout,
-                                   StructDataLayout const &textureIndexBufferLayout,
-                                   StructDataLayout const &geometryInstanceBufferLayout) {
+void Scene::createRTStorageBuffers(StructDataLayout const &geometryInstanceBufferLayout) {
 
   uint32_t geometryInstanceSize = geometryInstanceBufferLayout.size;
   uint32_t materialIndexOffset = geometryInstanceBufferLayout.elements.at("materialIndex").offset;
   uint32_t geometryIndexOffset = geometryInstanceBufferLayout.elements.at("geometryIndex").offset;
-
-  uint32_t textureIndexSize = textureIndexBufferLayout.size;
-  uint32_t emissionOffset = textureIndexBufferLayout.elements.at("emission").offset;
-  uint32_t diffuseOffset = textureIndexBufferLayout.elements.at("diffuse").offset;
-  uint32_t metallicOffset = textureIndexBufferLayout.elements.at("metallic").offset;
-  uint32_t roughnessOffset = textureIndexBufferLayout.elements.at("roughness").offset;
-  uint32_t normalOffset = textureIndexBufferLayout.elements.at("normal").offset;
-  uint32_t transmissionOffset = textureIndexBufferLayout.elements.at("transmission").offset;
-
   auto objects = getObjects();
 
   uint32_t instanceCount{0};
   uint32_t meshCount{0};
   uint32_t materialCount{0};
-  uint32_t textureCount{0};
 
   std::unordered_map<std::shared_ptr<resource::SVMesh>, uint32_t> mesh2Id;
   std::unordered_map<std::shared_ptr<resource::SVMaterial>, uint32_t> material2Id;
-  std::unordered_map<std::shared_ptr<resource::SVTexture>, uint32_t> texture2Id;
 
   std::vector<std::shared_ptr<resource::SVMesh>> meshes;
   std::vector<std::shared_ptr<resource::SVMetallicMaterial>> materials;
@@ -1070,7 +1397,6 @@ void Scene::createRTStorageBuffers(StructDataLayout const &materialBufferLayout,
   for (auto &obj : objects) {
     for (auto &shape : obj->getModel()->getShapes()) {
       shape->mesh->uploadToDevice(*mContext);
-      shape->material->uploadToDevice(*mContext);
       ++instanceCount;
 
       if (!mesh2Id.contains(shape->mesh)) {
@@ -1079,18 +1405,7 @@ void Scene::createRTStorageBuffers(StructDataLayout const &materialBufferLayout,
       }
       if (!material2Id.contains(shape->material)) {
         material2Id[shape->material] = materialCount++;
-        auto mat = std::static_pointer_cast<resource::SVMetallicMaterial>(shape->material);
-        materials.push_back(mat);
-
-        std::array matTextures{mat->getEmissionTexture(),  mat->getBaseColorTexture(),
-                               mat->getNormalTexture(),    mat->getMetallicTexture(),
-                               mat->getRoughnessTexture(), mat->getTransmissionTexture()};
-        for (auto tex : matTextures) {
-          if (tex && !texture2Id.contains(tex)) {
-            texture2Id[tex] = textureCount++;
-            textures.push_back(tex);
-          }
-        }
+        materials.push_back(std::static_pointer_cast<resource::SVMetallicMaterial>(shape->material));
       }
     }
   }
@@ -1111,38 +1426,38 @@ void Scene::createRTStorageBuffers(StructDataLayout const &materialBufferLayout,
     }
   }
 
-  std::vector<uint8_t> textureIndexBuffer(materialCount * textureIndexSize);
-  uint32_t materialIndex{0};
-  for (auto mat : materials) {
-    auto emissionTex = mat->getEmissionTexture();
-    auto diffuseTex = mat->getBaseColorTexture();
-    auto normalTex = mat->getNormalTexture();
-    auto metallicTex = mat->getMetallicTexture();
-    auto roughnessTex = mat->getRoughnessTexture();
-    auto transmissionTex = mat->getTransmissionTexture();
-
-    int emissionId = emissionTex ? texture2Id.at(emissionTex) : -1;
-    int diffuseId = diffuseTex ? texture2Id.at(diffuseTex) : -1;
-    int normalId = normalTex ? texture2Id.at(normalTex) : -1;
-    int metallicId = metallicTex ? texture2Id.at(metallicTex) : -1;
-    int roughnessId = roughnessTex ? texture2Id.at(roughnessTex) : -1;
-    int transmissionId = transmissionTex ? texture2Id.at(transmissionTex) : -1;
-
-    std::memcpy(textureIndexBuffer.data() + materialIndex * textureIndexSize + emissionOffset,
-                &emissionId, sizeof(int));
-    std::memcpy(textureIndexBuffer.data() + materialIndex * textureIndexSize + diffuseOffset,
-                &diffuseId, sizeof(int));
-    std::memcpy(textureIndexBuffer.data() + materialIndex * textureIndexSize + normalOffset,
-                &normalId, sizeof(int));
-    std::memcpy(textureIndexBuffer.data() + materialIndex * textureIndexSize + metallicOffset,
-                &metallicId, sizeof(int));
-    std::memcpy(textureIndexBuffer.data() + materialIndex * textureIndexSize + roughnessOffset,
-                &roughnessId, sizeof(int));
-    std::memcpy(textureIndexBuffer.data() + materialIndex * textureIndexSize + transmissionOffset,
-                &transmissionId, sizeof(int));
-
-    ++materialIndex;
+  // textures[]: the materials' textures, then those of textured lights
+  mRTTextureSlots.clear();
+  auto textureSlot = [&](std::shared_ptr<resource::SVTexture> const &texture) {
+    if (!texture) {
+      return -1;
+    }
+    auto [slot, added] =
+        mRTTextureSlots.try_emplace(texture, static_cast<int>(textures.size()));
+    if (added) {
+      texture->loadAsync().get();
+      texture->uploadToDevice(*mContext);
+      textures.push_back(texture);
+    }
+    return slot->second;
+  };
+  mRTMaterials = std::move(materials);
+  mRTMaterialRecords.clear();
+  for (auto const &material : mRTMaterials) {
+    mRTMaterialRecords.push_back(packMaterial(*material, textureSlot));
   }
+  mRTMaterialFeatures = materialFeatures(mRTMaterialRecords);
+  mRTMaterialBuffer = core::Buffer::Create(
+      *mContext, std::max<size_t>(mRTMaterialRecords.size(), 1) * sizeof(GpuMaterial),
+      vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferDst,
+      VMA_MEMORY_USAGE_CPU_TO_GPU);
+  if (!mRTMaterialRecords.empty()) {
+    mRTMaterialBuffer->upload(mRTMaterialRecords);
+  }
+  mRTMaterialVersion = resource::SVMetallicMaterial::getGlobalVersion();
+  ++mRTMaterialVersions.content;
+  ++mRTMaterialVersions.emission;
+  ++mRTTablesVersion;
 
   mVertexBuffers.clear();
   mIndexBuffers.clear();
@@ -1150,19 +1465,6 @@ void Scene::createRTStorageBuffers(StructDataLayout const &materialBufferLayout,
     mVertexBuffers.push_back(mesh->getVertexBuffer(*mContext).getVulkanBuffer());
     mIndexBuffers.push_back(mesh->getIndexBuffer(*mContext).getVulkanBuffer());
   }
-
-  // build materials
-  mMaterialBuffers.clear();
-  for (auto mat : materials) {
-    mMaterialBuffers.push_back(mat->getDeviceBuffer(*mContext).getVulkanBuffer());
-  }
-
-  // build texture index
-  mTextureIndexBuffer = core::Buffer::Create(
-      *mContext, std::max(size_t(1), textureIndexBuffer.size()),
-      vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferDst,
-      VMA_MEMORY_USAGE_GPU_ONLY);
-  mTextureIndexBuffer->upload(textureIndexBuffer);
 
   mGeometryInstanceBuffer = core::Buffer::Create(
       *mContext, std::max(size_t(1), geometryInstanceBuffer.size()),
@@ -1195,87 +1497,40 @@ void Scene::createRTStorageBuffers(StructDataLayout const &materialBufferLayout,
     mPointSetBuffers.push_back(s->getVertexBuffer(*mContext).getVulkanBuffer());
   }
 
-  // begin lights
-  auto pointLights = getPointLights();
-  auto directionalLights = getDirectionalLights();
-  auto spotLights = getSpotLights();
-  auto texturedLights = getTexturedLights();
-  auto parallelogramLights = getParallelogramLights();
+  // lights; a textured light's texture joins textures[]
+  mRTLights.clear();
+  mRTLights.append(*this, textureSlot);
+  auto lightBuffer = [&](auto const &lights) {
+    // a shader array of zero length still needs a buffer to bind
+    return core::Buffer::Create(
+        *mContext, std::max<size_t>(lights.size(), 1) * sizeof(lights[0]),
+        vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferDst,
+        VMA_MEMORY_USAGE_CPU_TO_GPU);
+  };
+  mRTPointLightBuffer = lightBuffer(mRTLights.point);
+  mRTDirectionalLightBuffer = lightBuffer(mRTLights.directional);
+  mRTSpotLightBuffer = lightBuffer(mRTLights.spot);
+  mRTParallelogramLightBuffer = lightBuffer(mRTLights.parallelogram);
+  writeRTLightBuffers();
 
-  mRTPointLightBufferHost.clear();
-  for (auto l : pointLights) {
-    mRTPointLightBufferHost.push_back(
-        RTPointLight{.position = l->getPosition(), .radius = 0, .rgb = l->getColor()});
-  }
-  mRTPointLightBuffer = core::Buffer::Create(
-      *mContext, std::max(pointLights.size(), size_t(1)) * sizeof(RTPointLight),
-      vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferDst,
-      VMA_MEMORY_USAGE_CPU_TO_GPU);
-  mRTPointLightBuffer->upload(mRTPointLightBufferHost);
-
-  mRTDirectionalLightBufferHost.clear();
-  for (auto l : directionalLights) {
-    mRTDirectionalLightBufferHost.push_back(RTDirectionalLight{
-        .direction = l->getDirection(), .softness = l->getSoftness(), .rgb = l->getColor()});
-  }
-  mRTDirectionalLightBuffer = core::Buffer::Create(
-      *mContext, std::max(directionalLights.size(), size_t(1)) * sizeof(RTDirectionalLight),
-      vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferDst,
-      VMA_MEMORY_USAGE_CPU_TO_GPU);
-  mRTDirectionalLightBuffer->upload(mRTDirectionalLightBufferHost);
-
-  mRTSpotLightBufferHost.clear();
-  for (auto l : spotLights) {
-    mRTSpotLightBufferHost.push_back(
-        RTSpotLight{.viewMat = glm::affineInverse(l->getTransform().worldModelMatrix),
-                    .projMat = l->getShadowProjectionMatrix(),
-                    .rgb = l->getColor(),
-                    .position = l->getPosition(),
-                    .fovInner = l->getFovSmall(),
-                    .fovOuter = l->getFov(),
-                    .textureId = -1});
-  }
-  for (auto l : texturedLights) {
-    auto tex = l->getTexture();
-    tex->loadAsync().get(); // TODO: move to top
-    tex->uploadToDevice(*mContext);
-    if (tex && !texture2Id.contains(tex)) {
-      textures.push_back(tex);
-      texture2Id[tex] = textures.size() - 1;
-    }
-    int textureId = texture2Id.at(tex);
-
-    mRTSpotLightBufferHost.push_back(
-        RTSpotLight{.viewMat = glm::affineInverse(l->getTransform().worldModelMatrix),
-                    .projMat = l->getShadowProjectionMatrix(),
-                    .rgb = l->getColor(),
-                    .position = l->getPosition(),
-                    .fovInner = l->getFovSmall(),
-                    .fovOuter = l->getFov(),
-                    .textureId = textureId});
-  }
-  mRTSpotLightBuffer = core::Buffer::Create(
-      *mContext,
-      std::max(texturedLights.size() + spotLights.size(), size_t(1)) * sizeof(RTSpotLight),
-      vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferDst,
-      VMA_MEMORY_USAGE_CPU_TO_GPU);
-  mRTSpotLightBuffer->upload(mRTSpotLightBufferHost);
-
-  mRTParallelogramLightBufferHost.clear();
-  for (auto l : parallelogramLights) {
-    mRTParallelogramLightBufferHost.push_back(RTParallelogramLight{
-        .color = l->getColor(),
-        .position = l->getOrigin(),
-        .edge0 = l->getEdgeX(),
-        .edge1 = l->getEdgeY(),
-    });
-  }
-  mRTParallelogramLightBuffer = core::Buffer::Create(
-      *mContext, std::max(parallelogramLights.size(), size_t(1)) * sizeof(RTParallelogramLight),
-      vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferDst,
-      VMA_MEMORY_USAGE_CPU_TO_GPU);
-  mRTParallelogramLightBuffer->upload(mRTParallelogramLightBufferHost);
-  // end lights
+  // TLAS instance transforms for ray-traced motion vectors: Prev is what the shaders read, Last
+  // is the previous render version's rows the next snapshot copies into it. The first snapshot
+  // seeds both with the rows of its own version, so the first rendered frame reports no motion.
+  auto createInstanceRows = [&](size_t count) {
+    return core::Buffer::Create(
+        *mContext, std::max<size_t>(1, count) * sizeof(vk::AccelerationStructureInstanceKHR),
+        vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferSrc |
+            vk::BufferUsageFlagBits::eTransferDst,
+        VMA_MEMORY_USAGE_GPU_ONLY);
+  };
+  size_t instanceRows = objects.size() + pointObjects.size();
+  mPrevTLASInstanceBuffer = createInstanceRows(instanceRows);
+  mLastTLASInstanceBuffer = createInstanceRows(instanceRows);
+  // fresh buffers: the next snapshot seeds them from the instance rows of its own version, and
+  // no update has written rows into them yet
+  mTLASSnapshotInitialized = false;
+  mTLASSnapshotRenderVersion = 0;
+  mTLASRowsHostWritten = false;
 
   // build textures
   mTextures.clear();
@@ -1284,65 +1539,113 @@ void Scene::createRTStorageBuffers(StructDataLayout const &materialBufferLayout,
   }
 }
 
-void Scene::updateRTStorageBuffers() {
-  uint32_t i = 0;
-  for (auto l : getPointLights()) {
-    auto &b = mRTPointLightBufferHost.at(i);
-    b.position = l->getPosition();
-    b.radius = 0;
-    b.rgb = l->getColor();
-    ++i;
-  }
-  mRTPointLightBuffer->upload(mRTPointLightBufferHost);
-
-  i = 0;
-  for (auto l : getDirectionalLights()) {
-    auto &b = mRTDirectionalLightBufferHost.at(i);
-    b.direction = l->getDirection();
-    b.softness = l->getSoftness();
-    b.rgb = l->getColor();
-    ++i;
-  }
-  mRTDirectionalLightBuffer->upload(mRTDirectionalLightBufferHost);
-
-  i = 0;
-  for (auto l : getSpotLights()) {
-    auto &b = mRTSpotLightBufferHost.at(i);
-    b.viewMat = glm::affineInverse(l->getTransform().worldModelMatrix);
-    b.projMat = l->getShadowProjectionMatrix();
-    b.rgb = l->getColor();
-    b.position = l->getPosition();
-    b.fovInner = l->getFovSmall();
-    b.fovOuter = l->getFov();
-    ++i;
-  }
-  for (auto l : getTexturedLights()) {
-    auto &b = mRTSpotLightBufferHost.at(i);
-    b.viewMat = glm::affineInverse(l->getTransform().worldModelMatrix);
-    b.projMat = l->getShadowProjectionMatrix();
-    b.rgb = l->getColor();
-    b.position = l->getPosition();
-    b.fovInner = l->getFovSmall();
-    b.fovOuter = l->getFov();
-    ++i;
-  }
-  mRTSpotLightBuffer->upload(mRTSpotLightBufferHost);
-
-  i = 0;
-  for (auto l : getParallelogramLights()) {
-    auto &b = mRTParallelogramLightBufferHost.at(i);
-    b.color = l->getColor();
-    b.position = l->getOrigin();
-    b.edge0 = l->getEdgeX();
-    b.edge1 = l->getEdgeY();
-    ++i;
-  }
-  mRTParallelogramLightBuffer->upload(mRTParallelogramLightBufferHost);
+void Scene::writeRTLightBuffers() {
+  auto upload = [](core::Buffer &buffer, auto const &lights) {
+    if (!lights.empty()) {
+      buffer.upload(lights);
+    }
+  };
+  upload(*mRTPointLightBuffer, mRTLights.point);
+  upload(*mRTDirectionalLightBuffer, mRTLights.directional);
+  upload(*mRTSpotLightBuffer, mRTLights.spot);
+  upload(*mRTParallelogramLightBuffer, mRTLights.parallelogram);
 }
 
-void Scene::buildRTResources(StructDataLayout const &materialBufferLayout,
-                             StructDataLayout const &textureIndexBufferLayout,
-                             StructDataLayout const &geometryInstanceBufferLayout,
+void Scene::updateRTStorageBuffers() {
+  // the scene version did not change, so the same lights and textures are repacked
+  mRTLights.clear();
+  mRTLights.append(*this, [&](std::shared_ptr<resource::SVTexture> const &texture) {
+    if (!texture) {
+      return -1;
+    }
+    auto it = mRTTextureSlots.find(texture);
+    return it == mRTTextureSlots.end() ? -1 : it->second;
+  });
+  writeRTLightBuffers();
+}
+
+uint64_t Scene::getRTTablesVersion() {
+  std::lock_guard lock(mRTResourcesLock);
+  return mRTTablesVersion;
+}
+
+Scene::RTMaterialFeatures Scene::getRTMaterialFeatures() {
+  std::lock_guard lock(mRTResourcesLock);
+  return mRTMaterialFeatures;
+}
+
+std::optional<Scene::RTMaterialVersions> Scene::uploadRTMaterials() {
+  std::lock_guard lock(mRTResourcesLock);
+  if (mRTResourcesVersion != mVersion) {
+    return std::nullopt;
+  }
+  uint64_t version = resource::SVMetallicMaterial::getGlobalVersion();
+  if (version == mRTMaterialVersion) {
+    return mRTMaterialVersions;
+  }
+
+  bool newTexture = false;
+  std::vector<GpuMaterial> records;
+  records.reserve(mRTMaterials.size());
+  for (auto const &material : mRTMaterials) {
+    records.push_back(
+        packMaterial(*material, [&](std::shared_ptr<resource::SVTexture> const &texture) {
+          auto slot = mRTTextureSlots.find(texture);
+          newTexture |= slot == mRTTextureSlots.end();
+          return slot == mRTTextureSlots.end() ? -1 : slot->second;
+        }));
+  }
+  if (newTexture) {
+    // textures[] is sized at build time: drop the tables so buildRTResources repacks them
+    mRTResourcesVersion = 0;
+    return std::nullopt;
+  }
+  mRTMaterialVersion = version;
+  // edits of other scenes' materials bump the global version too; they leave this table as is
+  if (records.empty() ||
+      std::memcmp(records.data(), mRTMaterialRecords.data(),
+                  records.size() * sizeof(GpuMaterial)) == 0) {
+    return mRTMaterialVersions;
+  }
+  // IntegratorTables::build leaves out an emissive material whose coat or fuzz weight is non-zero,
+  // whose base colour is not opaque, or that uses baseColor/emission textures; thinWalled and
+  // transmission also change single- vs double-sided emissive visibility.
+  bool emissionChanged = false;
+  for (size_t i = 0; i < records.size(); ++i) {
+    auto const &now = records[i];
+    auto const &before = mRTMaterialRecords[i];
+    emissionChanged |= now.twoSided != before.twoSided ||
+                       now.parameters.emissionColor != before.parameters.emissionColor ||
+                       now.parameters.emissionStrength != before.parameters.emissionStrength ||
+                       now.parameters.coatWeight != before.parameters.coatWeight ||
+                       now.parameters.fuzzWeight != before.parameters.fuzzWeight ||
+                       now.parameters.baseColor.a != before.parameters.baseColor.a ||
+                       now.parameters.thinWalled != before.parameters.thinWalled ||
+                       now.parameters.transmissionWeight != before.parameters.transmissionWeight ||
+                       now.textures[resource::SVMetallicMaterial::eBaseColor] !=
+                           before.textures[resource::SVMetallicMaterial::eBaseColor] ||
+                       now.textures[resource::SVMetallicMaterial::eTransmission] !=
+                           before.textures[resource::SVMetallicMaterial::eTransmission] ||
+                       now.textures[resource::SVMetallicMaterial::eEmission] !=
+                           before.textures[resource::SVMetallicMaterial::eEmission];
+  }
+
+  // make sure scene is not in use
+  if (mAccessFences.size()) {
+    if (mContext->getDevice().waitForFences(mAccessFences, VK_TRUE, UINT64_MAX) !=
+        vk::Result::eSuccess) {
+      throw std::runtime_error("failed to wait for scene access fence");
+    }
+  }
+  mRTMaterialBuffer->upload(records);
+  mRTMaterialRecords = std::move(records);
+  mRTMaterialFeatures = materialFeatures(mRTMaterialRecords);
+  ++mRTMaterialVersions.content;
+  mRTMaterialVersions.emission += emissionChanged;
+  return mRTMaterialVersions;
+}
+
+void Scene::buildRTResources(StructDataLayout const &geometryInstanceBufferLayout,
                              bool externalInstanceBuffer) {
 
   std::lock_guard lock(mRTResourcesLock);
@@ -1354,8 +1657,7 @@ void Scene::buildRTResources(StructDataLayout const &materialBufferLayout,
     mTLAS->enableExternalInstanceBuffer();
   }
   if (mRTResourcesVersion != mVersion) {
-    createRTStorageBuffers(materialBufferLayout, textureIndexBufferLayout,
-                           geometryInstanceBufferLayout);
+    createRTStorageBuffers(geometryInstanceBufferLayout);
     mRTResourcesVersion = mVersion;
   }
 }
@@ -1410,8 +1712,14 @@ void Scene::uploadRTLights() {
   updateRTStorageBuffers();
 }
 
-void Scene::registerAccessFence(vk::Fence fence) { mAccessFences.push_back(fence); }
-void Scene::unregisterAccessFence(vk::Fence fence) { std::erase(mAccessFences, fence); }
+void Scene::registerAccessFence(vk::Fence fence) {
+  std::lock_guard lock(mRTResourcesLock);
+  mAccessFences.push_back(fence);
+}
+void Scene::unregisterAccessFence(vk::Fence fence) {
+  std::lock_guard lock(mRTResourcesLock);
+  std::erase(mAccessFences, fence);
+}
 
 } // namespace scene
 } // namespace svulkan2

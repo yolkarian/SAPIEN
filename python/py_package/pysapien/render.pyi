@@ -5,10 +5,11 @@ import sapien.pysapien
 import sapien.pysapien.internal_renderer
 import sapien.pysapien.physx
 import typing
-__all__ = ['RenderBodyComponent', 'RenderConfig', 'RenderCameraComponent', 'RenderCameraGroup', 'RenderCubemap', 'RenderCudaMeshComponent', 'RenderDirectionalLightComponent', 'RenderLightComponent', 'RenderMaterial', 'RenderParallelogramLightComponent', 'RenderPointCloudComponent', 'RenderPointLightComponent', 'RenderSceneLoaderNode', 'RenderShape', 'RenderShapeBox', 'RenderShapeCapsule', 'RenderShapeCylinder', 'RenderShapePlane', 'RenderShapePrimitive', 'RenderShapeSphere', 'RenderShapeTriangleMesh', 'RenderShapeTriangleMeshPart', 'RenderSpotLightComponent', 'RenderSystem', 'RenderSystemGroup', 'RenderTexture', 'RenderTexture2D', 'RenderTexturedLightComponent', 'RenderVRDisplay', 'RenderWindow', 'SapienRenderer', 'can_shutdown', 'get_live_resources', 'shutdown', 'clear_cache', 'enable_vr', 'get_device_summary', 'get_imgui_ini_filename', 'get_vr_action_manifest_filename', 'get_vr_enabled', 'load_scene', 'set_global_config', 'set_imgui_ini_filename', 'set_light_colors', 'set_light_directions', 'set_light_poses', 'set_log_level', 'set_vr_action_manifest_filename']
+__all__ = ['RenderBodyComponent', 'RenderConfig', 'RenderCameraComponent', 'RenderCameraGroup', 'RenderCubemap', 'RenderCudaMeshComponent', 'RenderDirectionalLightComponent', 'RenderLightComponent', 'RenderMaterial', 'RenderParallelogramLightComponent', 'RenderPointCloudComponent', 'RenderPointLightComponent', 'RenderSceneLoaderNode', 'RenderShape', 'RenderShapeBox', 'RenderShapeCapsule', 'RenderShapeCylinder', 'RenderShapePlane', 'RenderShapePrimitive', 'RenderShapeSphere', 'RenderShapeTriangleMesh', 'RenderShapeTriangleMeshPart', 'RenderSpotLightComponent', 'RenderSystem', 'RenderSystemGroup', 'RenderTexture', 'RenderTexture2D', 'RenderTexturedLightComponent', 'RenderVRDisplay', 'RenderWindow', 'SapienRenderer', 'can_shutdown', 'get_live_resources', 'shutdown', 'clear_cache', 'enable_vr', 'get_default_render_config', 'get_device_summary', 'get_imgui_ini_filename', 'get_vr_action_manifest_filename', 'get_vr_enabled', 'load_scene', 'set_default_render_config', 'set_global_config', 'set_imgui_ini_filename', 'set_light_colors', 'set_light_directions', 'set_light_poses', 'set_log_level', 'set_vr_action_manifest_filename']
 M = typing.TypeVar("M", bound=int)
 N = typing.TypeVar("N", bound=int)
 class RenderBodyComponent(sapien.pysapien.Component):
+    cast_shadow: bool
     shading_mode: int
     visibility: float
     def __init__(self) -> None:
@@ -87,17 +88,12 @@ class RenderCameraComponent(sapien.pysapien.Component):
     def get_picture_cuda(self, name: str) -> sapien.pysapien.CudaArray:
         """
         This function transfers the rendered image into a CUDA buffer.
-        
+
         Usage:
-        
-        # use torch backend
-        sapien.set_cuda_tensor_backend("torch")  # called once per process
-        image: torch.Tensor = camera.get_picture_cuda()
-        
-        # use default backend
-        image = camera.get_picture_cuda()
-        torch_tensor = torch.as_tensor(image)
-        
+
+        image = camera.get_picture_cuda("Color")
+        torch_tensor = torch.as_tensor(image, device="cuda")
+
         Warning: The camera must not be destroyed when the GPU tensor is in use by the
         consumer library. Make a copy if needed.
         """
@@ -138,7 +134,7 @@ class RenderCameraComponent(sapien.pysapien.Component):
         ...
     def set_principal_point(self, cx: float, cy: float) -> None:
         ...
-    def set_property(self, name: str, value: bool | int | float | str) -> None:
+    def set_property(self, name: str, value: bool | int | float) -> None:
         """
         Runtime per-camera override of one uniform parameter of this camera's pack.
 
@@ -146,7 +142,7 @@ class RenderCameraComponent(sapien.pysapien.Component):
         creating the camera), as do an unknown name, a wrong type and an out-of-range value. All
         three are checked against the pack's pack.json, before the renderer sees the value.
         """
-    def get_property(self, name: str) -> bool | int | float:
+    def get_property(self, name: str) -> int | float:
         """
         Runtime override of a property, else the config's effective value. A bool parameter reads
         as 0 or 1.
@@ -220,6 +216,9 @@ class RenderCameraComponent(sapien.pysapien.Component):
         ...
     @property
     def ortho_top(self) -> float:
+        ...
+    @property
+    def render_config(self) -> RenderConfig:
         ...
     @property
     def width(self) -> int:
@@ -345,12 +344,27 @@ class RenderCudaMeshComponent(sapien.pysapien.Component):
     def cuda_vertices(self) -> sapien.pysapien.CudaArray:
         ...
 class RenderDirectionalLightComponent(RenderLightComponent):
+    shadow_cascades: int
     shadow_half_size: float
+    softness: float
     def __init__(self) -> None:
+        ...
+    def get_shadow_cascades(self) -> int:
         ...
     def get_shadow_half_size(self) -> float:
         ...
+    def get_softness(self) -> float:
+        ...
+    def set_shadow_cascades(self, count: int) -> None:
+        """
+        Number of rasterization shadow map cascades, 1 to 3 (default 3). Cascade extents are 0.15,
+        0.40 and 1.0 times shadow_half_size; fewer cascades keep the outermost ones, so the light
+        renders fewer shadow passes into less GPU memory at coarser detail near its origin. Setup-only
+        for render system groups; ray-tracing packs ignore it.
+        """
     def set_shadow_half_size(self, size: float) -> None:
+        ...
+    def set_softness(self, softness: float) -> None:
         ...
 class RenderLightComponent(sapien.pysapien.Component):
     color: numpy.ndarray[typing.Literal[3], numpy.dtype[numpy.float32]]
@@ -401,79 +415,210 @@ class RenderLightComponent(sapien.pysapien.Component):
         ...
 class RenderMaterial:
     __hash__: typing.ClassVar[None] = None  # type: ignore[assignment]
+    alpha_cutoff: float
+    """The alpha threshold of "mask" (glTF alphaCutoff, 0.5 by default)."""
+    alpha_mode: str
+    """
+    glTF alphaMode of base_color.a and of the base colour texture's alpha: "blend" (the default
+    for a new RenderMaterial) keeps it as geometry coverage (drawn per ray by the ray tracers;
+    alpha-tested at 0.5 by rasterization's opaque and shadow passes, blended by its transparent
+    passes), "opaque" ignores the alpha (including imported glTF OPAQUE materials), "mask" cuts
+    out below alpha_cutoff.
+    """
     base_color: typing.Annotated[list[float], pybind11_stubgen.typing_ext.FixedSize(4)]
-    base_color_texture: RenderTexture2D
+    """RGBA base colour; the alpha channel is the geometry coverage (cut-out), not transparency."""
+    base_color_texture: RenderTexture2D | None
+    base_weight: float
+    """OpenPBR base_weight."""
+    coat_color: typing.Annotated[list[float], pybind11_stubgen.typing_ext.FixedSize(3)]
+    """OpenPBR coat_color: RGB tint of the clear-coat layer."""
+    coat_ior: float
+    """OpenPBR coat_ior."""
+    coat_roughness: float
+    """OpenPBR coat_roughness."""
+    coat_weight: float
+    """OpenPBR coat_weight."""
     emission: typing.Annotated[list[float], pybind11_stubgen.typing_ext.FixedSize(4)]
-    emission_texture: RenderTexture2D
+    """
+    RGB emitted colour and, in alpha, the emission strength: OpenPBR emission_luminance as a plain
+    radiance multiplier.
+    """
+    emission_texture: RenderTexture2D | None
+    fuzz_color: typing.Annotated[list[float], pybind11_stubgen.typing_ext.FixedSize(3)]
+    """OpenPBR fuzz_color: RGB tint of the fuzz (sheen) layer."""
+    fuzz_roughness: float
+    """OpenPBR fuzz_roughness."""
+    fuzz_weight: float
+    """OpenPBR fuzz_weight."""
     ior: float
+    """OpenPBR specular_ior: index of refraction of the base dielectric."""
     metallic: float
-    metallic_texture: RenderTexture2D
-    normal_texture: RenderTexture2D
+    """OpenPBR base_metalness."""
+    metallic_texture: RenderTexture2D | None
+    normal_texture: RenderTexture2D | None
+    occlusion_strength: float
+    """
+    How much the occlusion texture darkens ambient and image-based light: occlusion = mix(1,
+    texel, strength), glTF's occlusionTexture.strength.
+    """
+    occlusion_texture: RenderTexture2D | None
     roughness: float
-    roughness_texture: RenderTexture2D
-    specular: float
+    """OpenPBR specular_roughness."""
+    roughness_texture: RenderTexture2D | None
+    specular_color: typing.Annotated[list[float], pybind11_stubgen.typing_ext.FixedSize(3)]
+    """OpenPBR specular_color: RGB tint of the specular reflection."""
+    specular_roughness_anisotropy: float
+    """OpenPBR specular_roughness_anisotropy."""
+    specular_weight: float
+    """
+    OpenPBR specular_weight: scales the normal-incidence reflectance of `ior`. A previous
+    specular value s maps to specular_weight 2*s at ior 1.5 for dielectrics; metals keep 1,
+    since their reflectance is base_color scaled by specular_weight (at most 1).
+    """
+    thin_walled: bool
+    """OpenPBR geometry_thin_walled: a closed thin shell rather than a solid."""
+    two_sided: bool
+    """
+    Whether both faces of the mesh are visible (glTF doubleSided): the ray tracers then show its
+    back faces and let them cast shadows too.
+    """
     transmission: float
-    transmission_roughness: float
-    transmission_texture: RenderTexture2D
+    """OpenPBR transmission_weight."""
+    transmission_color: typing.Annotated[list[float], pybind11_stubgen.typing_ext.FixedSize(3)]
+    """OpenPBR transmission_color: RGB tint of light passing through."""
+    transmission_depth: float
+    """
+    OpenPBR transmission_depth in scene units (metres): the distance over which the transmitted
+    colour reaches full saturation.
+    """
+    transmission_texture: RenderTexture2D | None
     def __eq__(self, arg0: RenderMaterial) -> bool:  # type: ignore[override]
         ...
-    def __init__(self, emission: typing.Annotated[list[float], pybind11_stubgen.typing_ext.FixedSize(4)] = [0.0, 0.0, 0.0, 0.0], base_color: typing.Annotated[list[float], pybind11_stubgen.typing_ext.FixedSize(4)] = [1.0, 1.0, 1.0, 1.0], specular: float = 0.5, roughness: float = 0.44999998807907104, metallic: float = 0.0, transmission: float = 0.0, ior: float = 1.4500000476837158, transmission_roughness: float = 0.0) -> None:
+    def __init__(self, emission: typing.Annotated[list[float], pybind11_stubgen.typing_ext.FixedSize(4)] = [0.0, 0.0, 0.0, 0.0], base_color: typing.Annotated[list[float], pybind11_stubgen.typing_ext.FixedSize(4)] = [1.0, 1.0, 1.0, 1.0], specular_weight: float = 1.0, roughness: float = 0.44999998807907104, metallic: float = 0.0, transmission: float = 0.0, ior: float = 1.5) -> None:
         ...
     def get_base_color(self) -> typing.Annotated[list[float], pybind11_stubgen.typing_ext.FixedSize(4)]:
         ...
-    def get_base_color_texture(self) -> RenderTexture2D:
+    def get_base_color_texture(self) -> RenderTexture2D | None:
+        ...
+    def get_base_weight(self) -> float:
+        ...
+    def get_coat_color(self) -> typing.Annotated[list[float], pybind11_stubgen.typing_ext.FixedSize(3)]:
+        ...
+    def get_coat_ior(self) -> float:
+        ...
+    def get_coat_roughness(self) -> float:
+        ...
+    def get_coat_weight(self) -> float:
         ...
     def get_emission(self) -> typing.Annotated[list[float], pybind11_stubgen.typing_ext.FixedSize(4)]:
         ...
-    def get_emission_texture(self) -> RenderTexture2D:
+    def get_emission_texture(self) -> RenderTexture2D | None:
+        ...
+    def get_fuzz_color(self) -> typing.Annotated[list[float], pybind11_stubgen.typing_ext.FixedSize(3)]:
+        ...
+    def get_fuzz_roughness(self) -> float:
+        ...
+    def get_fuzz_weight(self) -> float:
         ...
     def get_ior(self) -> float:
         ...
     def get_metallic(self) -> float:
         ...
-    def get_metallic_texture(self) -> RenderTexture2D:
+    def get_metallic_texture(self) -> RenderTexture2D | None:
         ...
-    def get_normal_texture(self) -> RenderTexture2D:
+    def get_normal_texture(self) -> RenderTexture2D | None:
+        ...
+    def get_occlusion_strength(self) -> float:
+        ...
+    def get_occlusion_texture(self) -> RenderTexture2D | None:
         ...
     def get_roughness(self) -> float:
         ...
-    def get_roughness_texture(self) -> RenderTexture2D:
+    def get_roughness_texture(self) -> RenderTexture2D | None:
         ...
-    def get_specular(self) -> float:
+    def get_specular_color(self) -> typing.Annotated[list[float], pybind11_stubgen.typing_ext.FixedSize(3)]:
+        ...
+    def get_specular_roughness_anisotropy(self) -> float:
+        ...
+    def get_specular_weight(self) -> float:
+        ...
+    def get_alpha_cutoff(self) -> float:
+        ...
+    def get_alpha_mode(self) -> str:
+        ...
+    def get_two_sided(self) -> bool:
+        ...
+    def set_alpha_cutoff(self, cutoff: float) -> None:
+        ...
+    def set_alpha_mode(self, mode: str) -> None:
+        ...
+    def set_two_sided(self, two_sided: bool) -> None:
+        ...
+    def get_thin_walled(self) -> bool:
         ...
     def get_transmission(self) -> float:
         ...
-    def get_transmission_roughness(self) -> float:
+    def get_transmission_color(self) -> typing.Annotated[list[float], pybind11_stubgen.typing_ext.FixedSize(3)]:
         ...
-    def get_transmission_texture(self) -> RenderTexture2D:
+    def get_transmission_depth(self) -> float:
+        ...
+    def get_transmission_texture(self) -> RenderTexture2D | None:
         ...
     def set_base_color(self, color: typing.Annotated[list[float], pybind11_stubgen.typing_ext.FixedSize(4)]) -> None:
         ...
-    def set_base_color_texture(self, texture: RenderTexture2D) -> None:
+    def set_base_color_texture(self, texture: RenderTexture2D | None) -> None:
+        ...
+    def set_base_weight(self, weight: float) -> None:
+        ...
+    def set_coat_color(self, color: typing.Annotated[list[float], pybind11_stubgen.typing_ext.FixedSize(3)]) -> None:
+        ...
+    def set_coat_ior(self, ior: float) -> None:
+        ...
+    def set_coat_roughness(self, roughness: float) -> None:
+        ...
+    def set_coat_weight(self, weight: float) -> None:
         ...
     def set_emission(self, emission: typing.Annotated[list[float], pybind11_stubgen.typing_ext.FixedSize(4)]) -> None:
         ...
-    def set_emission_texture(self, texture: RenderTexture2D) -> None:
+    def set_emission_texture(self, texture: RenderTexture2D | None) -> None:
+        ...
+    def set_fuzz_color(self, color: typing.Annotated[list[float], pybind11_stubgen.typing_ext.FixedSize(3)]) -> None:
+        ...
+    def set_fuzz_roughness(self, roughness: float) -> None:
+        ...
+    def set_fuzz_weight(self, weight: float) -> None:
         ...
     def set_ior(self, ior: float) -> None:
         ...
     def set_metallic(self, metallic: float) -> None:
         ...
-    def set_metallic_texture(self, texture: RenderTexture2D) -> None:
+    def set_metallic_texture(self, texture: RenderTexture2D | None) -> None:
         ...
-    def set_normal_texture(self, texture: RenderTexture2D) -> None:
+    def set_normal_texture(self, texture: RenderTexture2D | None) -> None:
+        ...
+    def set_occlusion_strength(self, strength: float) -> None:
+        ...
+    def set_occlusion_texture(self, texture: RenderTexture2D | None) -> None:
         ...
     def set_roughness(self, roughness: float) -> None:
         ...
-    def set_roughness_texture(self, texture: RenderTexture2D) -> None:
+    def set_roughness_texture(self, texture: RenderTexture2D | None) -> None:
         ...
-    def set_specular(self, specular: float) -> None:
+    def set_specular_color(self, color: typing.Annotated[list[float], pybind11_stubgen.typing_ext.FixedSize(3)]) -> None:
+        ...
+    def set_specular_roughness_anisotropy(self, anisotropy: float) -> None:
+        ...
+    def set_specular_weight(self, weight: float) -> None:
+        ...
+    def set_thin_walled(self, thin_walled: bool) -> None:
         ...
     def set_transmission(self, transmission: float) -> None:
         ...
-    def set_transmission_roughness(self, roughness: float) -> None:
+    def set_transmission_color(self, color: typing.Annotated[list[float], pybind11_stubgen.typing_ext.FixedSize(3)]) -> None:
         ...
-    def set_transmission_texture(self, texture: RenderTexture2D) -> None:
+    def set_transmission_depth(self, depth: float) -> None:
+        ...
+    def set_transmission_texture(self, texture: RenderTexture2D | None) -> None:
         ...
 class RenderParallelogramLightComponent(RenderLightComponent):
     def __init__(self) -> None:
@@ -513,7 +658,12 @@ class RenderPointCloudComponent(sapien.pysapien.Component):
     def set_vertices(self, vertices: numpy.ndarray[tuple[M, typing.Literal[3]], numpy.dtype[numpy.float32]] | list | tuple) -> RenderPointCloudComponent:
         ...
 class RenderPointLightComponent(RenderLightComponent):
+    radius: float
     def __init__(self) -> None:
+        ...
+    def get_radius(self) -> float:
+        ...
+    def set_radius(self, radius: float) -> None:
         ...
 class RenderSceneLoaderNode:
     def flatten(self) -> tuple[list[RenderShapeTriangleMesh], list[RenderLightComponent]]:
@@ -701,15 +851,20 @@ class RenderShapeTriangleMeshPart:
 class RenderSpotLightComponent(RenderLightComponent):
     inner_fov: float
     outer_fov: float
+    radius: float
     def __init__(self) -> None:
         ...
     def get_inner_fov(self) -> float:
         ...
     def get_outer_fov(self) -> float:
         ...
+    def get_radius(self) -> float:
+        ...
     def set_inner_fov(self, fov: float) -> None:
         ...
     def set_outer_fov(self, fov: float) -> None:
+        ...
+    def set_radius(self, radius: float) -> None:
         ...
 class RenderConfig:
     """
@@ -734,9 +889,9 @@ class RenderConfig:
     """
     def __init__(self, shader_pack: str = 'default', preset: str | None = None) -> None:
         ...
-    def __contains__(self, arg0: str) -> bool:
+    def __contains__(self, name: str) -> bool:
         ...
-    def __delitem__(self, arg0: str) -> None:
+    def __delitem__(self, name: str) -> None:
         ...
     def __eq__(self, arg0: object) -> bool:
         ...
@@ -785,8 +940,8 @@ class RenderConfig:
     @property
     def picture_formats(self) -> dict[str, str]:
         """
-        Render target name -> image format string, e.g. {'Color': 'r8g8b8a8unorm'}. Ray tracing
-        packs do not support it.
+        Render target name -> image format string, e.g. {'Color': 'r8g8b8a8unorm'}. Supported
+        by rasterization and rt_batch packs; standalone ray tracing packs reject non-empty maps.
         """
     @picture_formats.setter
     def picture_formats(self, arg0: dict[str, str]) -> None:
@@ -813,7 +968,7 @@ class RenderConfig:
 class RenderSystem(sapien.pysapien.System):
     ambient_light: numpy.ndarray[typing.Literal[3], numpy.dtype[numpy.float32]]
     batched_render_shared: bool
-    cubemap: RenderCubemap
+    cubemap: RenderCubemap | None
     @typing.overload
     def __init__(self, device: sapien.pysapien.Device | None = None) -> None:
         ...
@@ -832,7 +987,7 @@ class RenderSystem(sapien.pysapien.System):
         ...
     def get_cameras(self) -> list[RenderCameraComponent]:
         ...
-    def get_cubemap(self) -> RenderCubemap:
+    def get_cubemap(self) -> RenderCubemap | None:
         ...
     def get_lights(self) -> list[RenderLightComponent]:
         ...
@@ -844,7 +999,7 @@ class RenderSystem(sapien.pysapien.System):
         ...
     def set_batched_render_shared(self, shared: bool) -> None:
         ...
-    def set_cubemap(self, cubemap: RenderCubemap) -> None:
+    def set_cubemap(self, cubemap: RenderCubemap | None) -> None:
         ...
     @property
     def _internal_scene(self) -> sapien.pysapien.internal_renderer.Scene:
@@ -1255,6 +1410,9 @@ class RenderWindow:
         ...
     @property
     def ortho_top(self) -> float:
+        ...
+    @property
+    def render_config(self) -> RenderConfig:
         ...
     @property
     def shift(self) -> bool:

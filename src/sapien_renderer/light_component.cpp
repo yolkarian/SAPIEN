@@ -3,6 +3,7 @@
 #include "sapien/scene.h"
 #include <svulkan2/scene/light.h>
 #include <svulkan2/scene/scene.h>
+#include <cmath>
 
 namespace sapien {
 namespace sapien_renderer {
@@ -12,6 +13,7 @@ void SapienRenderPointLightComponent::onAddToScene(Scene &scene) {
   auto s = system->getScene();
   mPointLight = &s->addPointLight();
   mPointLight->setColor({mColor.x, mColor.y, mColor.z});
+  mPointLight->setRadius(mRadius);
   mPointLight->enableShadow(mShadowEnabled);
   mPointLight->setShadowParameters(mShadowNear, mShadowFar, mShadowMapSize);
   system->registerComponent(
@@ -34,8 +36,10 @@ void SapienRenderDirectionalLightComponent::onAddToScene(Scene &scene) {
   auto s = system->getScene();
   mDirectionalLight = &s->addDirectionalLight();
   mDirectionalLight->setColor({mColor.x, mColor.y, mColor.z});
+  mDirectionalLight->setSoftness(mSoftness);
   mDirectionalLight->enableShadow(mShadowEnabled);
   mDirectionalLight->setShadowParameters(mShadowNear, mShadowFar, mShadowHalfSize, mShadowMapSize);
+  mDirectionalLight->setShadowCascadeCount(mShadowCascades);
   system->registerComponent(
       std::static_pointer_cast<SapienRenderLightComponent>(shared_from_this()));
 }
@@ -54,6 +58,7 @@ void SapienRenderSpotLightComponent::onAddToScene(Scene &scene) {
   auto s = system->getScene();
   mSpotLight = &s->addSpotLight();
   mSpotLight->setColor({mColor.x, mColor.y, mColor.z});
+  mSpotLight->setRadius(mRadius);
   mSpotLight->enableShadow(mShadowEnabled);
   mSpotLight->setShadowParameters(mShadowNear, mShadowFar, mShadowMapSize);
   mSpotLight->setFovSmall(mFovInner);
@@ -81,6 +86,7 @@ void SapienRenderTexturedLightComponent::onAddToScene(Scene &scene) {
   auto s = system->getScene();
   mSpotLight = &s->addTexturedLight();
   mSpotLight->setColor({mColor.x, mColor.y, mColor.z});
+  mSpotLight->setRadius(mRadius);
   mSpotLight->enableShadow(mShadowEnabled);
   mSpotLight->setShadowParameters(mShadowNear, mShadowFar, mShadowMapSize);
   mSpotLight->setFovSmall(mFovInner);
@@ -234,6 +240,22 @@ void SapienRenderLightComponent::setShadowMapSize(uint32_t size) {
   markLightStateDirty();
 }
 
+void SapienRenderDirectionalLightComponent::setShadowCascades(uint32_t count) {
+  checkSetupMutable("set directional light shadow cascades");
+  constexpr uint32_t kMaxCascades = svulkan2::scene::DirectionalLight::kMaxShadowCascadeCount;
+  if (count < 1 || count > kMaxCascades) {
+    throw std::runtime_error("directional light shadow cascades must be from 1 to " +
+                             std::to_string(kMaxCascades));
+  }
+  if (mShadowCascades == count) {
+    return;
+  }
+  prepareLightResourceUpdate();
+  mShadowCascades = count;
+  internalApplyShadowParameters();
+  markLightStateDirty();
+}
+
 void SapienRenderTexturedLightComponent::setTexture(
     std::shared_ptr<SapienRenderTexture2D> texture) {
   checkSetupMutable("set textured-light texture");
@@ -355,6 +377,40 @@ void SapienRenderSpotLightComponent::internalApplyShadowEnabled() {
   }
 }
 
+void SapienRenderPointLightComponent::setRadius(float radius) {
+  // a NaN or infinite radius would turn every `rt` shadow ray toward this light into NaN
+  if (!std::isfinite(radius) || radius < 0.f) {
+    throw std::runtime_error("point light radius must be finite and non-negative");
+  }
+  mRadius = radius;
+  if (mPointLight) {
+    mPointLight->setRadius(radius);
+  }
+  markLightStateDirty();
+}
+
+void SapienRenderDirectionalLightComponent::setSoftness(float softness) {
+  if (!std::isfinite(softness) || softness < 0.f) {
+    throw std::runtime_error("directional light softness must be finite and non-negative");
+  }
+  mSoftness = softness;
+  if (mDirectionalLight) {
+    mDirectionalLight->setSoftness(softness);
+  }
+  markLightStateDirty();
+}
+
+void SapienRenderSpotLightComponent::setRadius(float radius) {
+  if (!std::isfinite(radius) || radius < 0.f) {
+    throw std::runtime_error("spot light radius must be finite and non-negative");
+  }
+  mRadius = radius;
+  if (mSpotLight) {
+    mSpotLight->setRadius(radius);
+  }
+  markLightStateDirty();
+}
+
 void SapienRenderPointLightComponent::internalApplyShadowParameters() {
   if (mPointLight) {
     mPointLight->setShadowParameters(mShadowNear, mShadowFar, mShadowMapSize);
@@ -364,6 +420,7 @@ void SapienRenderDirectionalLightComponent::internalApplyShadowParameters() {
   if (mDirectionalLight) {
     mDirectionalLight->setShadowParameters(mShadowNear, mShadowFar, mShadowHalfSize,
                                            mShadowMapSize);
+    mDirectionalLight->setShadowCascadeCount(mShadowCascades);
   }
 }
 void SapienRenderSpotLightComponent::internalApplyShadowParameters() {

@@ -210,7 +210,7 @@ class ControlWindow(Plugin):
         far = self.window.far
 
         copy_to_clipboard(
-            f'camera = add_camera(name="", width={width}, height={height}, fovy={fovy:.3g}, near={near:.3g}, far={far:.3g})\n'
+            f'camera = scene.add_camera(name="", width={width}, height={height}, fovy={fovy:.3g}, near={near:.3g}, far={far:.3g})\n'
             f"camera.set_local_pose({sapien.Pose(p, q).__repr__()})"
         )
 
@@ -219,7 +219,11 @@ class ControlWindow(Plugin):
             self.ui_window = None
             return
 
-        if self.focused_camera and self.focused_camera and self.ui_camera_image:
+        if (
+            self.focused_camera
+            and self.ui_camera_image
+            and not self.focused_camera.render_config.is_batch_ray_tracing
+        ):
             self.focused_camera.take_picture()
             self.ui_camera_image.Size(0, 0)
             self.ui_camera_image.Picture(
@@ -426,14 +430,16 @@ class ControlWindow(Plugin):
     def _handle_gpu_pick(self, viewer, x: int, y: int) -> bool:
         if not self.window.ctrl:
             return False
-        targets = self.window.display_picture_names
-        if "Segmentation" not in targets or "Position" not in targets:
+        # "Segmentation" is a uvec4 target, so display_picture_names does not list it
+        try:
+            segmentation = self.window.get_picture_pixel("Segmentation", x, y)
+            camera_position = self.window.get_picture_pixel("Position", x, y)
+        except (RuntimeError, IndexError):
+            # a pack that renders no segmentation or position target cannot be picked
             return False
-        segmentation = self.window.get_picture_pixel("Segmentation", x, y)
         entity = self.find_entity_by_id(segmentation[1], segmentation[2])
         if entity is None:
             return False
-        camera_position = self.window.get_picture_pixel("Position", x, y)
         if not np.all(np.isfinite(camera_position)) or camera_position[3] >= 1:
             return False
         camera_point = np.append(camera_position[:3], 1.0)
@@ -475,7 +481,12 @@ class ControlWindow(Plugin):
             ww, wh = self.window.size
             if mx < 0 or my < 0 or mx >= ww or my >= wh:
                 return
-            tw, th = self.window.get_picture_size("Segmentation")
+            # "Segmentation" is a uvec4 target, so display_picture_names does not list it
+            try:
+                tw, th = self.window.get_picture_size("Segmentation")
+            except (RuntimeError, IndexError):
+                # a pack that renders no segmentation target cannot be picked
+                return
             mx = mx * tw / ww
             my = my * th / wh
 
@@ -620,7 +631,6 @@ class ControlWindow(Plugin):
         self.fps = "FPS: 0"
 
         self._camera_index = 0
-        self._denoiser = False
 
         # display objects
         self.camera_linesets = []

@@ -4,11 +4,160 @@ Migration-sensitive additions, removals, and behavior changes only, newest first
 
 ## Unreleased
 
+Removed sensor modules and internal renderer renames:
+
+- **Removed:** `sapien.sensor.activelight` (`ActiveLightSensor`) and `sapien.sensor.depth_processor`
+  are gone. `activelight` imported `sapien.core.Renderer`, which does not exist, so it raised on
+  import; `depth_processor` was importable but unused by it. `python/py_package/sensor/__init__.py`
+  exports only `StereoDepthSensor`/`StereoDepthSensorConfig` (`sapien.sensor.stereodepth`).
+- **Breaking (`sapien.internal_renderer`, low-level only):** `Context.create_material(...)`'s
+  `specular` argument is now `specular_weight`, and its `ior` default is `1.5` (was `1.01`).
+  `Material.set_specular` is now `set_specular_weight`. `Material.set_emission` takes an RGBA
+  array (`emission.rgb` colour, `emission.a` strength multiplier); on `dev` it was bound to
+  `setRoughness` by mistake, so it wrote the roughness. `Material.set_transmission` is now
+  bound to `setTransmission` (it also wrote the roughness before). `create_material`/`Material`
+  are the low-level renderer API: the Viewer's own helper visuals call `create_material`
+  positionally with `specular_weight`/`ior` values that read the same, and nothing in
+  `sapien.render` or `sapien.physx` uses these.
+
+Linux-only platform support:
+
+- **Breaking:** SAPIEN supports Linux (`x86_64`) only. Windows wheel builds, CI jobs, and all Windows/non-Linux runtime, physics (`PhysXGpu_64.dll`, `msvcrt` download lock, `%USERPROFILE%`), renderer (`VK_KHR_EXTERNAL_*_WIN32`, `OpenImageDenoise*.dll`), CUDA (`nvcuda.dll`), and Pinocchio fallback paths have been removed. `setup.py` and CMake now reject non-Linux platforms at configure/build time.
+
+Grouped rasterization single-submit and target/pass trimming:
+
+- **Behavior change (`RenderCameraGroup` with rasterization packs):** `RenderCameraGroup.take_picture()` now records all unique scene shadow passes, all member camera raster passes, and all CUDA-buffer copies into one reusable command buffer with a single queue submit per frame. A group of `rt` cameras is not single-submit: a standalone ray-tracing pack traces one camera per submission, so such a group renders each member in turn. Member raster cameras also trim render targets, `VK_ATTACHMENT_UNUSED` outputs, shadow passes, post chains, and unreferenced passes to the transitive dependencies of the `render_targets` passed to `create_camera_group()` (requesting an unknown target raises `RuntimeError` at `gpu_init()`; closing the group restores all pack targets for standalone capture). Request only the targets you consume (e.g. `["Color"]`, `["Albedo"]`, `["GbufferDepth"]`) to reduce per-camera VRAM and pass overhead. A member camera's own `take_picture()` clears the dirty flags the group's frame checks, so the group re-records its command buffer on the next frame (waiting first for that member's submission): material/texture, opacity/cull-mode and pipeline changes made since the group's last frame show without another `update_render()`.
+
+Half-resolution GTAO in `default` and `vr_default` rasterization packs:
+
+- **Behavior change:** `default` and `vr_default` replace inline SSAO with a half-resolution `ao` pass (`vulkan_shader/common/gtao.glsl`) plus a 3×3 depth-aware bilateral filter/upsample in `deferred.frag`. Controlled by the existing `ambientOcclusionStrength` (default `0.65`, `0` disables) and `ambientOcclusionRadius` (default `0.3` m) parameters.
+- `camera.get_picture_names()` on `default` / `vr_default` now includes `AmbientOcclusion` (`float32`, half-resolution shape `(ceil(H/2), ceil(W/2))`, raw GTAO visibility in `[0, 1]`). The bilateral upsample weights a tap by how close its depth is to the pixel's; a pixel with no tap at its own depth (a feature under two pixels wide) reads as unoccluded, never as the AO of the surface behind it.
+- Custom packs: output format follows the declared element shape, not its byte size. A scalar `float` output is an `r32f` render target and a scalar `int`/`uint` output an `r32i`/`r32ui` one — a 2D `(H, W)` picture, where all of them used to be 4-channel. `vec2` and `vec3` outputs are rejected at renderer creation ("invalid output attachment format"); declare `vec4` or a scalar.
+
+Rasterization shadow upgrades and scene-owned shared shadow maps:
+
+- **New light softness / radius properties (default `0.0`, real-time):**
+  - `RenderDirectionalLightComponent.softness` (`get_softness`/`set_softness`, optional `softness=` on `Scene.add_directional_light`): angular softness for raster PCSS soft shadows and RT directional shadow jitter.
+  - `RenderPointLightComponent.radius` and `RenderSpotLightComponent.radius` (`get_radius`/`set_radius`, optional `radius=` on `Scene.add_point_light`/`Scene.add_spot_light`): emitter radius in metres for raster PCSS soft shadows and RT shadow jitter.
+  - All three must be finite and non-negative; `NaN` and infinity raise ("must be finite and non-negative").
+- **Behavior change:** directional raster shadows use up to 3 concentric cascades (`0.15x`, `0.40x`, `1.0x` of `shadow_half_size`), point shadows use 16-tap cube PCF with slope bias instead of 1-tap un-biased depth comparison, and all raster shadow maps are owned by `Scene` and shared across cameras viewing the same scene (rendering shadows once per scene update instead of once per camera).
+- **New `RenderDirectionalLightComponent.shadow_cascades`** (`get_shadow_cascades`/`set_shadow_cascades`, optional `shadow_cascades=` on `Scene.add_directional_light`; C++ `getShadowCascades`/`setShadowCascades`, svulkan2 `DirectionalLight::setShadowCascadeCount`): `1` to `3`, default `3`; fewer cascades keep the outermost ones, so `1` is one map over the whole `shadow_half_size` (fork.16's shadow extent) with a third of the shadow passes and memory. Setup-only like `shadow_map_size` (raises after `RenderSystemGroup.gpu_init()`); other values raise `RuntimeError`. svulkan2's `kShadowCascadeCount` is renamed `kMaxShadowCascadeCount`.
+- **Breaking (custom raster packs with shadows):** `samplerDirectionalLightDepths` is now `sampler2DArray` (one layer per cascade, 1 to 3 per directional light; read the count with `textureSize(sampler, 0).z`) and `ShadowBuffer.directionalLightBuffers` holds `3 * N` `LightBuffer` entries, of which each light's first `shadow_cascades` are written (matching `pointLightBuffers` `6 * N`). `SpotLight` in `common/light_data.glsl` uses its last field as `float radius`.
+
+`RenderBodyComponent.cast_shadow` and full post-processing passes:
+
+- `RenderBodyComponent.cast_shadow` (default `True`): controls shadow casting in rasterization, `rt`, `shadow_catcher` and `rt_batch` (via TLAS instance mask bit `0x02`). Setting it to `False` keeps the body visible, also in reflections and behind glass, and lets every shadow ray and shadow map ignore it: it blocks no light that is sampled through shadow rays (point, directional, spot and parallelogram lights, the light-sampled part of environment and emissive light). Paths that bounce into it still hit it, so in `rt` it still darkens ambient light and the BSDF-sampled part of environment light, like Blender's shadow ray visibility. The `shadow_catcher` catcher surface ignores it entirely. Together with `visibility` and `shading_mode`, per-body draw state is setup-only for a sealed `RenderSystemGroup`: the group bakes recorded draws, object tables, and TLAS instance masks at `gpu_init()`, so assigning a different value afterwards raises instead of silently going stale or leaving the group's scene version changed (which used to make every later `update_render()` raise). Standalone `rt` cameras also pick up mid-range `(0, 1)` `visibility` edits immediately without requiring a pose update.
+- `toneMapper` now accepts `0..5` in the packs that declare it (`default`, `vr_default`, `rt`, `shadow_catcher`, `rt_batch`; `minimal` keeps a fixed gamma 2.2, `point` applies no curve, `trivial` and `vertex_color` are unlit): `0` gamma 2.2, `1` sRGB, `2` ACES (the default, except `rt_batch` where it is `0`), `3` Khronos PBR Neutral, `4` AgX, `5` Filmic (Hable).
+- Built-in `vulkan_shader/post/` adds `bloom`, `color_grade`, `lens` and `fxaa`. The `rt` pack runs `["bloom", "color_grade", "tonemap", "lens"]` (`bloom`, `color_grade` and `lens` default to identity, `tonemap` applies its curve; all parameters are settable via `RenderConfig` and `camera.set_property` without resetting accumulation) and declares presets `"preview"` (`spp=4, maxDepth=4`) and `"production"` (`spp=64, maxDepth=12, clampIndirect=10.0`). `bloomRadius` is at most 8 pixels. White balance is a Bradford adaptation (above 6500 K warms). Lens distortion, chromatic aberration and vignette are circular in pixels on non-square images.
+- Custom packs listing a built-in pass: the chain seeds every pass parameter so that an undeclared one leaves its pass at its default effect. `bloom`, `color_grade` and `lens` are identity there (`bloomIntensity` 0, `exposureEV` 0, `cdlSlope` 1, `whiteBalanceTemp` 6500, `lensDistortionK1` 0, ...), but `fxaa` smooths edges (`fxaaEdgeThreshold` 0.125, `fxaaSubpix` 0.75) and `tonemap` applies its curve (`exposure` 1, `toneMapper` 2). Declare a parameter in `pack.json` to tune it.
+
+The `rt` path tracer outputs first-batch AOVs:
+
+- New `rt` pictures from `camera.get_picture(name)`:
+  - `Depth` (`float32`, shape `(H, W)`): linear depth in metres along the camera view axis, `0` on sky (matches `rt_batch`).
+  - `MotionVector` (`float32`, shape `(H, W, 2)`): screen-space optical flow `(dx, dy)` in pixels (`curr - prev`, `+x` right, `+y` down), covering moving objects, moving cameras and rotating sky; `0` on the initial frame — also for a camera that moved between `gpu_init()` and the first `update_render()` — on the first frame of an object or camera added mid-run, and after an idle `update_render()`. The previous frame is per scene render version: every camera of the scene and repeated `take_picture()` calls of one step see the same motion, and an object moved without a render reports its move on the next one; camera-group cameras with GPU poses (`cuda`, PhysX-mounted) report motion since the previous frame, and `rt_batch` groups seed every camera's previous view in the first update after `gpu_init()`. A Viewer reports motion since the previous rendered frame for every pose transport (CPU, staged and direct PhysX-GPU), CUDA-driven bodies included; an idle frame after a move reports zero, and a paused Viewer whose helper node moved without `update_render()` reports that move on the next frame and then settles to zero.
+  - `Emission`, `DiffuseDirect`, `SpecularDirect`, `DiffuseIndirect`, `SpecularIndirect` (`float32`, shape `(H, W, 4)`): accumulated over frames; their RGB sum equals `HdrColor` (before denoising) everywhere in the image. Classes follow scattering events: light reached through an alpha cutout or a semi-transparent surface keeps its class.
+- Custom RT packs may declare `rg32f`/`rg16f`/`rgba16f` `out<Name>` storage images and bind `PrevTlasInstances` in the scene set (`rt` uses binding 20).
+
+`shadow_catcher` composites the shadow measure at the path's first scattering vertex:
+
+- **Behavior change:** the catcher surface (segmentation id `1`) is recognised wherever the
+  path's first scattering hit is, so a catcher seen through a see-through surface — a `MASK`
+  cut-out, `BLEND` coverage, or a body with `visibility < 1` — still reports the shadow
+  measure, not ordinary opaque shading with full alpha. `maxDepth` bounds scattering events
+  (a pass-through of the uncovered part of a surface neither scatters nor advances the depth
+  counter), with a separate cap of 1024 pass-throughs for a path that never scatters.
+  `russianRoulette` terminates a path after `russianRouletteMinBounces` scattering events; it
+  never ends a pass-through bounce, and a path that still ends before reaching a surface
+  writes the sky into the geometric AOVs.
+
+Materials follow the first batch of OpenPBR Surface 1.1:
+
+- **Breaking:** `RenderMaterial(specular=...)` and `.specular` are gone. Use `specular_weight`,
+  which scales the normal-incidence reflectance of `ior`; for dielectrics `specular=s` is
+  `specular_weight=2*s` at the new default `ior=1.5` (was 1.45). Metals keep
+  `specular_weight=1`: their reflectance is the base colour scaled by `specular_weight`
+  (clamped to 1), so `metallic=1, specular=0` migrated by the dielectric rule renders black.
+  `transmission_roughness` is removed.
+- New `RenderMaterial` members: `alpha_mode` (`"opaque"`, `"mask"`, `"blend"`; glTF's alphaMode, `"blend"` for a newly constructed material, `"opaque"` for imported OPAQUE materials) and `alpha_cutoff` (default `0.5`) decide whether `base_color.a` and the base colour texture's alpha become geometry coverage: OPAQUE ignores both, MASK cuts out below the cutoff, and BLEND keeps the alpha as geometry coverage. The ray tracers (`rt`, `shadow_catcher`, `rt_batch`) draw coverage per ray, deterministically per pixel, sample and triangle, so a frame repeats exactly. Rasterization cannot blend in an opaque pass: the G-buffer pass and every `shadow.frag` alpha-test coverage at one half (`materialCoversOpaquePass`), and in a pack with a transparent forward pass a shape whose base-colour factor alpha is below 1 is routed there and blends. `trivial` honours the mode as well (it writes the coverage as its alpha and discards a fragment that covers nothing, so a `MASK` hole leaves no depth); `vertex_color` ignores materials. Nothing in rasterization is stochastic, and raster shadow maps ignore a partial object `visibility` — a body casts a full shadow until it is fully invisible or `cast_shadow=False`. Editing material coverage/texture/alpha mode invalidates shared shadow maps automatically. `two_sided` (default `False`, glTF `doubleSided`) shows back faces in ray tracers (two-sided shadows) and disables backface culling in raster G-buffer draws. OpenPBR fields (defaults): `base_weight` (`1.0`), `specular_weight` (`1.0`), `specular_color` (`[1,1,1]`),
+  `specular_roughness_anisotropy` (`0.0`), `transmission_color` (`[1,1,1]`), `transmission_depth` (`0.0` m),
+  `coat_weight` (`0.0`), `coat_color` (`[1,1,1]`), `coat_roughness` (`0.0`), `coat_ior` (`1.6`), `fuzz_weight` (`0.0`), `fuzz_color` (`[1,1,1]`),
+  `fuzz_roughness` (`0.5`), `thin_walled` (`False`), `occlusion_texture`, `occlusion_strength` (`1.0`: `mix(1, texel, strength)`). `metallic` (`0.0`),
+  `roughness` (`0.45`), `ior` (`1.5`), `transmission` (`0.0`), `base_color` and `emission` keep their meaning.
+- **Behavior change (glTF import):** `KHR_materials_specular` maps to `specular_weight` and
+  `specular_color`, except on fully metallic materials (the extension leaves the metal BRDF
+  alone); a colour above 1 moves its excess into `specular_weight`. `KHR_materials_ior` 0 (the
+  specular-glossiness mode) becomes `ior=10000` (reflectance 1) and 1 stays 1. Every glTF
+  material with transmission is tinted by its whole base colour, factor and texture (the
+  renderers-only `transmissionTintByBaseColor` flag, which `rt` and `shadow_catcher` apply
+  instead of `transmission_color`); a `KHR_materials_volume` attenuation colour and distance
+  still become `transmission_color`/`transmission_depth` and multiply on top, and without a
+  volume thickness the material is thin-walled. Editing `transmission_color` therefore does not
+  remove the tint of an imported glTF transmission material. The occlusion texture's
+  `strength` becomes `occlusion_strength`. Other
+  formats keep reading an IOR of 1 or less (OBJ's `Ni 1`) as 1.5, and their light maps
+  (Collada's ambient texture) are no longer imported as occlusion.
+- **Behavior change (`rt`, `shadow_catcher`):** base-colour alpha is coverage, so a glass made
+  with `base_color` alpha now looks cut-out; use `transmission=1.0` (and
+  `transmission_color`). Transmission is tinted by `transmission_color`, not the base colour —
+  except on an imported glTF transmission material, which keeps the base-colour tint the
+  extension asks for (see above). The tint is applied once, where light enters a body; a
+  two-sided closed body adds no tint where the light leaves, and a thin-walled sheet tints on
+  each face.
+  Coat, fuzz, anisotropy, specular colour, thin walls and `transmission_depth` absorption are
+  shaded by the path tracers and by `rt_batch`'s `pbr` tier (direct light). The raster packs
+  shade coat, fuzz and specular colour over their base BRDF (anisotropy averaged into the
+  roughness, no transmission) and the occlusion texture; materials without coat or fuzz render
+  as before. Deferred raster packs have a new `uvec4` picture `Material` (packed layers).
+  A coat denser than the base no longer gives a bright grazing ring, a coated glass body no
+  longer gains energy, glass at an IOR ratio of 1 transmits, a metal's `specular_weight` acts
+  as at most 1 everywhere, and fuzz reflects its full albedo (brighter at grazing angles than
+  before). Emissive meshes whose visible emission differs from their raw radiance are
+  found by BSDF sampling only: an emission texture, a base-colour texture, a coat, fuzz,
+  base-colour alpha below 1 or object `transparency`.
+- Custom packs: `Material` (`common/material.glsl`) is 512 bytes; `fresnel`, `textureMask`
+  and `emission` became `specularWeight` (with `ior`), slot tests (`material.xTexture >= 0`)
+  and `emissionColor`/`emissionStrength`; the word after `thinWalled` is `occlusionStrength`,
+  which a pack applies as `mix(1.0, occlusionTexel, material.occlusionStrength)`.
+  `common/bsdf.glsl` is replaced by `common/openpbr.glsl`.
+
+Rasterization lights have no fixed limit:
+
+- **Behavior change:** the built-in raster packs draw every light of the scene instead of at
+  most 3 directional, 10 point and 10 spot lights (`minimal`: 10 point). The bound is the
+  device's uniform-buffer range (on NVIDIA 2047 point or directional, 371 spot and textured
+  lights); beyond it the camera raises `RuntimeError` and renders again once enough lights are
+  removed. Shadow casters and textured lights remain bounded by the pack's shadow maps. In
+  `minimal`, textured lights now sample their shadow map.
+- **Breaking (custom raster packs):** lights are the uniform buffers `PointLights`,
+  `DirectionalLights` and `SpotLights` of the scene set (records of
+  `common/light_data.glsl`, formerly `common/rt_light.glsl`), sized by the specialization
+  constants `NUM_POINT_LIGHTS`, `NUM_DIRECTIONAL_LIGHTS`, `NUM_SPOT_LIGHTS`; `SceneBuffer` keeps
+  only `ambientLight`; textured lights follow the spot lights. Copy `default/scene_set.glsl`
+  and use `common/raster_lighting.glsl` (`sapienAddDirectLighting`).
+
+Ray tracing reads the rasterizers' material records:
+
+- **Breaking (custom ray-tracing packs):** `rt`, `shadow_catcher` and `rt_batch` read one
+  storage buffer `Materials { Material m[]; } materials` (records of
+  `common/material.glsl`; `rt` binding 2, `rt_batch` binding 5). `TextureIndices` is gone:
+  read `materials.m[i].baseColorTexture` (and `roughnessTexture`, `normalTexture`,
+  `metallicTexture`, `emissionTexture`, `transmissionTexture`, -1 for none).
+- **Behavior change:** editing a material after the first `rt` frame restarts accumulation
+  (old samples were kept); an emission edit relights the scene through light sampling; a
+  texture new to the scene's materials rebuilds its ray-tracing tables (it was ignored).
+- `rt_batch` groups apply material edits before each frame. A texture the group did not
+  have at `gpu_init()` raises `RuntimeError` from `take_picture()`; assign textures before
+  `gpu_init()`. An ambient-light change after `gpu_init()` reaches every output scene: every
+  changed environment's ambient is written before the group's renderer uploads the ambient of
+  all environments at once.
+
 Shader packs post-process through `pack.json`:
 
 - **Breaking:** `"post"` in `pack.json` lists compute passes (`<pack>/post/<name>.comp`, else
-  the built-in `vulkan_shader/post/<name>.comp`) run in order. `rt` and `shadow_catcher`
-  declare `"post": ["tonemap"]`; `exposure` and `toneMapper` are parameters of that pass and
+  the built-in `vulkan_shader/post/<name>.comp`) run in order. `rt` declares
+  `"post": ["bloom", "color_grade", "tonemap", "lens"]` and `shadow_catcher` declares
+  `"post": ["tonemap"]`; `exposure` and `toneMapper` are parameters of the `tonemap` pass and
   are set as before (`cfg["exposure"]`, `camera.set_property`).
 - Ray tracing: the first pass reads `HdrColor`, the last writes `Color`; `postprocessing.comp`
   is no longer read and a pack without `"post"` has no `Color` picture. Custom packs: add
@@ -26,9 +175,13 @@ The `rt` path tracer samples its lights:
   with BSDF sampling by multiple importance sampling; environment radiance is no longer
   clamped to 100. HDR maps and emissive meshes light the scene at full strength, and images
   converge faster and look different. Emissive meshes are sampled at their current pose;
-  meshes with an emission texture are only found by BSDF rays.
+  meshes whose visible emission is not the raw radiance — an emission or base-colour
+  texture, a coat, fuzz, base-colour alpha below 1, or a body with `transparency` — are
+  only found by BSDF rays.
 - **Breaking (default):** `russianRoulette` defaults to `true` in `rt` and `shadow_catcher`.
-  Set `config["russianRoulette"] = False` for the previous termination.
+  Set `config["russianRoulette"] = False` for the previous termination. In
+  `shadow_catcher` it now actually terminates paths, after `russianRouletteMinBounces`
+  scattering events; before this release the flag had no effect there.
 - New `rt` uniform `clampIndirect` (float, default `0` = off): clamps the brightest channel of
   every contribution after the first bounce (firefly control).
 - New `rt` variant `lightSampling` (`"mis"` default, `"nee"`, `"bsdf"`) for debugging; set it
@@ -37,8 +190,35 @@ The `rt` path tracer samples its lights:
 - Shadow rays pass transparent and transmissive occluders with the light they let through
   (base-colour alpha, object `transparency`, `transmission` tinted by the base colour)
   instead of being blocked by them.
-- Building needs the Zig module `src/sapien_renderer/alias_table.zig` (linked into the
-  renderer like `pack_manifest.zig`; wheels and the SDK need no Zig at run time).
+- Building needs the Zig module `3rd_party/sapien-vulkan-2/src/renderer/alias_table.zig`
+  (linked into svulkan2, whose `cmake/zig.cmake` SAPIEN shares; wheels and the SDK need no Zig
+  at run time).
+- `rt` and `shadow_catcher` trace shadow rays inline with a ray query from the closest-hit
+  shader (`common/rt_shadow.glsl`, `traceShadowTransmittance`), about 5x cheaper per sample than
+  the pipeline trace they replace, with unchanged images. A custom ray-tracing pack may omit
+  `shadow.rmiss` (miss shader 1 when present); the built-in packs no longer ship it.
+- The `rt` camera payload (`rt/ray.glsl`) no longer carries `albedo`, `normal`,
+  `prevWorldPos`, `segmentation` and `depth`: the closest-hit or miss shader that finds a
+  pixel's first surface writes those outputs (`rt/outputs.glsl`, `writeGeometricAovs`) when
+  `camera.rgen` sets the payload's `recordAovs`. The renderer's camera and output descriptor
+  sets are visible to raygen, closest-hit and miss stages. Outputs are unchanged.
+- **Behavior change:** ray-tracing cameras compile their pack with `SAPIEN_NO_*` defines for the
+  material features (`COAT`, `FUZZ`, `TRANSMISSION`, `ANISOTROPY`) and light kinds
+  (`POINT_LIGHTS`, `DIRECTIONAL_LIGHTS`, `SPOT_LIGHTS`, `PARALLELOGRAM_LIGHTS`,
+  `ENVIRONMENT_SAMPLING`, `EMISSIVE_SAMPLING`) the scene lacks; images are unchanged. Adding or
+  removing such a feature recompiles the pack and rebuilds the camera's ray-tracing resources
+  on the next frame, which makes that frame slower.
+- **Behavior change:** in `rt`, `shadow_catcher` and the `rt_batch` `pbr` tier a dielectric's
+  diffuse base is scaled by one minus its specular lobe's directional albedo
+  (`openpbrDielectricAlbedo`, tabulated over view angle, roughness and IOR) instead of one minus
+  the Fresnel factor at the view direction. Rough surfaces no longer darken toward grazing (a
+  ground plane toward the horizon); images of rough dielectrics seen at shallow angles get
+  brighter.
+- **Behavior change:** the `default` and `vr_default` G-buffer passes keep a front face's
+  interpolated normal even where it points away from the camera and flip only a back face's
+  (`sapienFacingNormal` in `common/raster_material.glsl`, replacing `faceforward`), which removes
+  black stripes along creases of smoothed meshes such as stair nosings seen from above. A custom
+  raster pack copying the old G-buffer shaders keeps the old behavior.
 
 Shader packs declare their parameters in `pack.json`:
 
@@ -57,9 +237,9 @@ Shader packs declare their parameters in `pack.json`:
   returns the effective value (assignment, else the default); `name in cfg` is true
   only for explicit assignments; `del cfg[name]` reverts to the default. New
   read-only `cfg.parameters` (file order) and `cfg.presets`.
-- Defaults moved into `pack.json`: the hard-coded `rt` defaults (spp 32, maxDepth 8,
-  aperture 0, focusPlane 1, russianRoulette off, exposure 1, toneMapper 2) and the
-  batched renderer's `exposure` are now manifest defaults. A pack that declares
+- Defaults moved into `pack.json`: the `rt` defaults (`spp` 32, `maxDepth` 8, `aperture` 0,
+  `focusPlane` 1, `russianRoulette` true, `clampIndirect` 0, `lightSampling` `"mis"`, `exposure` 1,
+  `toneMapper` 2) and the batched renderer's `exposure` live in the manifest. A pack that declares
   different defaults renders them.
 - `camera.set_property` accepts uniform parameters only and also accepts `bool`; a
   variant parameter raises (set it on the `RenderConfig` before creating the camera).
@@ -78,7 +258,7 @@ Rasterization shader packs read one scene-wide descriptor set:
   `material` (uniform buffers), and `transforms[]`, `materials[]`, the bindless `textures[]`
   for any entry; shadow passes read `transforms[instance.transformIndex]` too. The
   `object_set.glsl` / `material_set.glsl` sets are removed; packs written against them fail to
-  load until ported. `Material` is 256 B; a material texture index of `-1` means no texture.
+  load until ported. `Material` is 512 B; a material texture index of `-1` means no texture.
 - **Breaking:** `max_num_textures` (`set_global_config`, default 512) is the number of
   `textures[]` slots; slot 0 is the white default texture and a scene needing more distinct
   textures raises `RuntimeError`. `max_num_materials` is only the initial size of
@@ -109,8 +289,15 @@ Batched ray tracing:
   positive, `0` on a miss), `Normal` (camera space), `Position` (camera-space xyz + normalized depth),
   `Segmentation` (`uvec4`, same semantics as rasterization).
 - Shading tier is the `shading` variant parameter: `"visibility"`, `"lambert"` (default) or
-  `"pbr"`; the `shadows` bool variant adds hard shadow rays and the `spp` uniform adds
-  deterministic supersampling. There is no `SPP` preprocessor definition.
+  `"pbr"`; the `shadows` bool variant enables deterministic alpha-correct shadows. Coverage
+  (`OPAQUE`/`MASK`/`BLEND` and `RenderBodyComponent.visibility` / `object.transparency`) is
+  decided per shape — stacked shapes of one body draw independent decisions — and camera and
+  shadow rays use independent decisions from the same fixed per-pixel, per-sample hash, so a
+  frame repeats exactly. A covered front face blocks, and so do both faces of a two-sided or
+  thin-walled material; the back face of an opaque one-sided material is ignored, as for the
+  camera ray. Points are spheres: a point does not shadow itself and casts a round shadow.
+  Transmission is not modelled. The `spp` uniform adds deterministic supersampling, and there
+  is no `SPP` preprocessor definition.
 - Uniform parameters of a batch pack come only from the `RenderConfig` and apply to the whole
   group: `exposure` (default 1.0), `toneMapper` (default 0) and `spp` (default 1, 1..32). Variants
   (`shading`, `shadows`, `maxShadowLights`) select shader source and are fixed when the group
@@ -130,7 +317,7 @@ Render configuration (breaking):
   | `RenderCameraComponent(w, h, shader_dir)`, `RenderWindow(w, h, shader_dir)`, `Viewer(shader_dir=...)` | same constructors with `render_config=cfg` |
   | `RenderWindow.set_shader_dir` | `RenderWindow.set_render_config(cfg)` |
   | `set_ray_tracing_samples_per_pixel` / `..._path_depth` / `..._denoiser` / `..._dof_aperture` / `..._dof_plane` and getters | `cfg["spp"]`, `cfg["maxDepth"]`, `cfg.denoiser`, `cfg["aperture"]`, `cfg["focusPlane"]` |
-  | `set_picture_format` | `cfg.picture_formats = {name: format}` |
+  | `set_picture_format` | `cfg.picture_formats = {name: format}` (raster & `rt_batch`; standalone `rt`/`shadow_catcher` raise) |
   | `set_msaa` / `get_msaa` | `cfg.msaa` |
 
   Consumers copy the config they are given, so one process can render rasterization and ray
@@ -156,16 +343,17 @@ Rendering:
   is still reproducible across runs. Custom RT packs can read the counter as push constant
   `int frameSeed`.
 - **Behavior change:** `camera.set_property(name, value)` on a ray-traced camera restarts
-  accumulation when the value changes (except `exposure` and `toneMapper`).
+  accumulation when a path-tracing uniform changes; post-processing pass parameters (`bloom*`,
+  `color_grade`, `tonemap`, `lens*`) preserve accumulated samples.
 - **Behavior change:** `sapien.render.clear_cache(shaders=True)` now really reloads edited shader
   files and includes, for raster and ray-tracing packs; shader compile errors raise `RuntimeError`
   with `file:line` of each error.
-- **Behavior change:** more lights than the raster pack stores (3 directional, 10 point, 10 spot)
-  are ignored instead of adding garbage lighting; shadowed lights are kept first.
+- **Behavior change:** more lights than the raster pack stored no longer add garbage lighting;
+  see "Rasterization lights have no fixed limit" above for the current behavior.
 - **Behavior change:** HDR environment maps keep radiance above 1 in rough reflections (raster
   image-based lighting); scenes lit by bright HDR maps render brighter than before.
-- **Behavior change:** glTF `KHR_materials_specular` now sets `RenderMaterial.specular` to
-  `0.5 * specularFactor * luminance(specularColor)`.
+- **Behavior change:** glTF `KHR_materials_specular` reads its colour as the colour instead of
+  the factor; see the OpenPBR section above for how it maps to the material.
 
 
 C++ programs (native trainers such as PufferLib 5.0, no Python):
@@ -244,6 +432,12 @@ CUDA interop and threads (JAX/Torch handoff without host synchronization):
   CAI object, `sapien.CudaArray`) into a SAPIEN buffer on its owner's stream after the
   producer finished it; the producer stays alive until the copy ran. This is how JAX writes
   actions into e.g. `cuda_articulation_target_qpos` before an apply.
+- `sapien.CudaArray(obj)` accepts a device pointer given through `__cuda_array_interface__` on
+  a thread where no CUDA context is current yet (no Torch/CuPy/JAX call before it); it used to
+  raise "invalid cuda pointer" there. The owning device is read with
+  `cuPointerGetAttribute(CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL)`, which needs no current context
+  and touches no other device; the previous fix entered the current device's primary context,
+  which created and retained `cuda:0`'s context in a process that uses another device.
 - New `PhysxGpuSystem.gpu_get_cuda_stream()` and `PhysxGpuSystem.gpu_wait_for(array)` (make
   the system's stream wait for a JAX/Torch/CuPy array without blocking the host).
 - Indexed GPU calls accept any `__dlpack__` producer, JAX arrays included, order the system's

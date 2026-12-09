@@ -60,6 +60,8 @@ void SapienRenderBodyComponent::onAddToScene(Scene &scene) {
 
     obj.setSegmentation({id, getEntity()->getPerSceneId(), scene.getId(), 0});
     obj.setTransparency(1.f - mVisibility);
+    obj.setShadingMode(mShadingMode);
+    obj.setCastShadow(mCastShadow);
   }
 
   // register
@@ -82,6 +84,14 @@ void SapienRenderBodyComponent::onRemoveFromScene(Scene &scene) {
 }
 
 void SapienRenderBodyComponent::setVisibility(float v) {
+  if (mVisibility == v) {
+    return;
+  }
+  if (mGroupSealCount > 0) {
+    throw std::runtime_error(
+        "failed to set visibility: a render system group baked this body's draw state at "
+        "gpu_init(); set it before RenderSystemGroup.gpu_init() or destroy the group");
+  }
   mVisibility = v;
   if (mNode) {
     for (auto c : mNode->getChildren()) {
@@ -94,6 +104,14 @@ void SapienRenderBodyComponent::setVisibility(float v) {
 float SapienRenderBodyComponent::getVisibility() const { return mVisibility; }
 
 void SapienRenderBodyComponent::setShadingMode(int mode) {
+  if (mShadingMode == mode) {
+    return;
+  }
+  if (mGroupSealCount > 0) {
+    throw std::runtime_error(
+        "failed to set shading_mode: a render system group baked this body's draw state at "
+        "gpu_init(); set it before RenderSystemGroup.gpu_init() or destroy the group");
+  }
   mShadingMode = mode;
   if (mNode) {
     for (auto c : mNode->getChildren()) {
@@ -104,6 +122,29 @@ void SapienRenderBodyComponent::setShadingMode(int mode) {
   }
 }
 int SapienRenderBodyComponent::getShadingMode() const { return mShadingMode; }
+
+void SapienRenderBodyComponent::setCastShadow(bool castShadow) {
+  // a no-op assignment must not bump the scene version: after a camera group sealed the scene
+  // any version bump makes every later update_render() raise, and setting the old value back
+  // cannot undo it
+  if (mCastShadow == castShadow) {
+    return;
+  }
+  if (mGroupSealCount > 0) {
+    throw std::runtime_error(
+        "failed to set cast_shadow: a render system group baked this body's shadow state at "
+        "gpu_init(); set it before RenderSystemGroup.gpu_init() or destroy the group");
+  }
+  mCastShadow = castShadow;
+  if (mNode) {
+    for (auto c : mNode->getChildren()) {
+      if (auto o = dynamic_cast<svulkan2::scene::Object *>(c)) {
+        o->setCastShadow(castShadow);
+      }
+    }
+  }
+}
+bool SapienRenderBodyComponent::getCastShadow() const { return mCastShadow; }
 
 void SapienRenderBodyComponent::setProperty(std::string const &name, int value) {
   if (!mNode) {
@@ -214,6 +255,15 @@ void SapienRenderBodyComponent::internalReleaseStaticPoseSeal() {
   }
 }
 
+void SapienRenderBodyComponent::internalSealGroupState() { ++mGroupSealCount; }
+
+void SapienRenderBodyComponent::internalReleaseGroupStateSeal() {
+  if (mGroupSealCount == 0) {
+    throw std::runtime_error("body group state seal count is already zero");
+  }
+  --mGroupSealCount;
+}
+
 SapienRenderBodyComponent::~SapienRenderBodyComponent() {
   for (auto s : mRenderShapes) {
     s->internalSetParent(nullptr);
@@ -242,6 +292,7 @@ std::shared_ptr<SapienRenderBodyComponent> SapienRenderBodyComponent::clone() co
   }
   body->setVisibility(getVisibility());
   body->setShadingMode(getShadingMode());
+  body->setCastShadow(getCastShadow());
   body->mRenderIdDisabled = mRenderIdDisabled;
   // TODO copy properties
   return body;

@@ -53,55 +53,27 @@ vk::UniqueRenderPass PrimitiveShadowPassParser::createRenderPass(
         &colorTargetLayouts,
     std::pair<vk::ImageLayout, vk::ImageLayout> const &depthLayout,
     vk::SampleCountFlagBits sampleCount) const {
+  // Like ShadowPassParser::createRenderPass: the renderer's barriers around all shadow passes
+  // keep the map in DEPTH_STENCIL_ATTACHMENT_OPTIMAL, and between the mesh and the point-set
+  // passes of a map it records the barrier that orders their depth writes.
+  // `depthLayout.first == eUndefined` selects a clear (no mesh shadow pass ran before), anything
+  // else a load of the mesh pass's depth.
   std::vector<vk::AttachmentDescription> attachmentDescriptions;
-
-  // Only Depth Attachment needed for Shadow Mapping
   attachmentDescriptions.push_back(vk::AttachmentDescription(
       vk::AttachmentDescriptionFlags(), depthFormat, sampleCount,
-      depthLayout.first == vk::ImageLayout::eUndefined
-          ? vk::AttachmentLoadOp::eClear
-          : vk::AttachmentLoadOp::eLoad,
+      depthLayout.first == vk::ImageLayout::eUndefined ? vk::AttachmentLoadOp::eClear
+                                                       : vk::AttachmentLoadOp::eLoad,
       vk::AttachmentStoreOp::eStore, vk::AttachmentLoadOp::eDontCare,
-      vk::AttachmentStoreOp::eDontCare,
-      depthLayout.first,    // Initial Layout
-      depthLayout.second)); // Final Layout
+      vk::AttachmentStoreOp::eDontCare, vk::ImageLayout::eDepthStencilAttachmentOptimal,
+      vk::ImageLayout::eDepthStencilAttachmentOptimal));
 
-  vk::AttachmentReference depthAttachment(
-      0, vk::ImageLayout::eDepthStencilAttachmentOptimal);
+  vk::AttachmentReference depthAttachment(0, vk::ImageLayout::eDepthStencilAttachmentOptimal);
 
-  vk::SubpassDescription subpassDescription(
-      {}, vk::PipelineBindPoint::eGraphics, 0, nullptr, 0, nullptr, nullptr,
-      &depthAttachment);
-
-  // TODO: compute a better dependency
-  std::array<vk::SubpassDependency, 2> deps{
-      vk::SubpassDependency(
-          VK_SUBPASS_EXTERNAL, 0,
-          vk::PipelineStageFlagBits::eColorAttachmentOutput |
-              vk::PipelineStageFlagBits::eEarlyFragmentTests |
-              vk::PipelineStageFlagBits::eLateFragmentTests,
-          vk::PipelineStageFlagBits::eFragmentShader |
-              vk::PipelineStageFlagBits::eColorAttachmentOutput,
-          vk::AccessFlagBits::eColorAttachmentWrite |
-              vk::AccessFlagBits::eDepthStencilAttachmentWrite,
-          vk::AccessFlagBits::eShaderRead |
-              vk::AccessFlagBits::eColorAttachmentWrite),
-      vk::SubpassDependency(
-          0, VK_SUBPASS_EXTERNAL,
-          vk::PipelineStageFlagBits::eColorAttachmentOutput |
-              vk::PipelineStageFlagBits::eEarlyFragmentTests |
-              vk::PipelineStageFlagBits::eLateFragmentTests,
-          vk::PipelineStageFlagBits::eFragmentShader |
-              vk::PipelineStageFlagBits::eColorAttachmentOutput,
-          vk::AccessFlagBits::eColorAttachmentWrite |
-              vk::AccessFlagBits::eDepthStencilAttachmentWrite,
-          vk::AccessFlagBits::eShaderRead |
-              vk::AccessFlagBits::eColorAttachmentWrite),
-  };
+  vk::SubpassDescription subpassDescription({}, vk::PipelineBindPoint::eGraphics, 0, nullptr, 0,
+                                            nullptr, nullptr, &depthAttachment);
 
   return device.createRenderPassUnique(vk::RenderPassCreateInfo(
-      {}, attachmentDescriptions.size(), attachmentDescriptions.data(), 1,
-      &subpassDescription, 2, deps.data()));
+      {}, attachmentDescriptions.size(), attachmentDescriptions.data(), 1, &subpassDescription));
 }
 
 vk::UniquePipeline PrimitiveShadowPassParser::createPipelineHelper(

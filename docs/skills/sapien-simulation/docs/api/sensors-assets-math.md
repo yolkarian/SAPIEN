@@ -183,47 +183,6 @@ Agent-facing compact API table. Source of truth is checked-in `.pyi`/wrapper sou
 |---|---|---|---|---|
 | `__init__` | method | `__init__(self)` |  |  |
 
-## ActiveLightSensor API
-
-Agent-facing compact API table. Source of truth is checked-in `.pyi`/wrapper source; verify pybind/C++ when behavior matters.
-
-- Preferred import prefix: `sapien.sensor.activelight`
-- Source files: `python/py_package/sensor/activelight.py`
-
-## Class index
-
-| Class | Bases | Use | Notes |
-|---|---|---|---|
-| `sapien.sensor.activelight.ActiveLightSensor` | `SensorEntity` | Active-light depth sensor wrapper. |  |
-
-## `sapien.sensor.activelight.ActiveLightSensor`
-
-- Use: Active-light depth sensor wrapper.
-- Bases: `SensorEntity`
-
-### Methods/properties
-
-| Member | Kind | Signature | Use | Notes |
-|---|---|---|---|---|
-| `clear_cache` | method | `clear_cache(self)` | Call clear cache. |  |
-| `get_depth` | method | `get_depth(self)` |  |  |
-| `get_ir` | method | `get_ir(self)` |  |  |
-| `get_pointcloud` | method | `get_pointcloud(self, frame='camera', with_rgb=False)` |  |  |
-| `get_pose` | method | `get_pose(self)` |  |  |
-| `get_rgb` | method | `get_rgb(self)` |  |  |
-| `set_pose` | method | `set_pose(self, pose: Pose)` |  |  |
-| `take_picture` | method | `take_picture(self)` | Note: we expect one scene.update_render() call before calling take_picture(). |  |
-| `__init__` | method | `__init__(self, sensor_name: str, renderer: Renderer, scene: Scene, sensor_type: Optional[str]='d415', rgb_resolution: Tuple[int, int]=None, ir_resolution: Tuple[int, int]=None, rgb_intrinsic: Optional[np.ndarray]=None, ir_intrinsic: Optional[np.ndarray]=None, trans_pose_l: Optional[Pose]=None, trans_pose_r: Optional[Pose]=None, light_pattern: Optional[str]=None, max_depth: float=10.0, min_depth: float=0.2, ir_ambient_strength: float=0.002, ir_light_dim_factor: float=0.05)` | :param sensor_name: Name of the sensor. :param renderer: Renderer used in the scene. :param scene: Scene that the sensor is attached to. :param sensor_type: If this is... |  |
-| `_create_cameras` | method | `_create_cameras(self)` | Call create cameras. |  |
-| `_depth2pts_np` | staticmethod | `_depth2pts_np(depth_map, cam_intrinsic, cam_extrinsic=np.eye(4))` |  |  |
-| `_fetch` | method | `_fetch(self, mod)` |  |  |
-| `_float2uint8` | staticmethod | `_float2uint8(x)` |  |  |
-| `_get_pixel_grids_np` | staticmethod | `_get_pixel_grids_np(height, width)` | Call get pixel grids np. |  |
-| `_ir_mode` | method | `_ir_mode(self)` |  |  |
-| `_normal_mode` | method | `_normal_mode(self)` |  |  |
-| `_pose2cv2ex` | staticmethod | `_pose2cv2ex(pose)` |  |  |
-| `_set_sensor_parameters` | method | `_set_sensor_parameters(self, sensor_type)` | Call set sensor parameters. |  |
-
 ## SimSenseComponent API
 
 Agent-facing compact API table. Source of truth is checked-in `.pyi`/wrapper source; verify pybind/C++ when behavior matters.

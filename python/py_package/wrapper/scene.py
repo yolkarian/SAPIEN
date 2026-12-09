@@ -71,7 +71,7 @@ def _default_ground_render_material(
 
     material = sapien.render.RenderMaterial(
         base_color=[1.0, 1.0, 1.0, 1.0],
-        specular=0.5,
+        specular_weight=1.0,
         roughness=0.6,
     )
     material.base_color_texture = texture
@@ -617,6 +617,7 @@ class Scene(_Scene):
         shadow_near=0.1,
         shadow_far=10.0,
         shadow_map_size=2048,
+        radius=0.0,
     ):
         entity = sapien.Entity()
         light = sapien.render.RenderPointLightComponent()
@@ -626,6 +627,7 @@ class Scene(_Scene):
         light.shadow_near = shadow_near
         light.shadow_far = shadow_far
         light.shadow_map_size = shadow_map_size
+        light.radius = radius
         light.pose = sapien.Pose(position)
         self.add_entity(entity)
         return light
@@ -640,6 +642,8 @@ class Scene(_Scene):
         shadow_near=-10.0,
         shadow_far=10.0,
         shadow_map_size=2048,
+        softness=0.0,
+        shadow_cascades=3,
     ):
         entity = sapien.Entity()
         light = sapien.render.RenderDirectionalLightComponent()
@@ -650,6 +654,8 @@ class Scene(_Scene):
         light.shadow_far = shadow_far
         light.shadow_half_size = shadow_scale
         light.shadow_map_size = shadow_map_size
+        light.softness = softness
+        light.shadow_cascades = shadow_cascades
         light.pose = sapien.Pose(
             position, sapien.math.shortest_rotation([1, 0, 0], direction)
         )
@@ -667,6 +673,7 @@ class Scene(_Scene):
         shadow_near=0.1,
         shadow_far=10.0,
         shadow_map_size=2048,
+        radius=0.0,
     ):
         entity = sapien.Entity()
         light = sapien.render.RenderSpotLightComponent()
@@ -678,6 +685,7 @@ class Scene(_Scene):
         light.shadow_map_size = shadow_map_size
         light.inner_fov = inner_fov
         light.outer_fov = outer_fov
+        light.radius = radius
         light.pose = sapien.Pose(
             position, sapien.math.shortest_rotation([1, 0, 0], direction)
         )
@@ -701,7 +709,7 @@ class Scene(_Scene):
     def remove_light(self, light):
         self.remove_entity(light.entity)
 
-    def set_environment_map(self, cubemap: str | RenderCubemap):
+    def set_environment_map(self, cubemap: str | RenderCubemap | None):
         if isinstance(cubemap, str):
             self.render_system.cubemap = sapien.render.RenderCubemap(cubemap)
         else:

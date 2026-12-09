@@ -16,7 +16,8 @@ wheel is built. In the source tree they live at the repository root:
 
 - `vulkan_shader/default`: default rasterization shader pack;
 - `vulkan_shader/rt`: ray-tracing shader pack;
-- additional packs such as `minimal`, `point`, `vertex_color`, and
+- `vulkan_shader/rt_batch`: batched ray-tracing compute shader pack for `RenderCameraGroup`;
+- additional packs such as `minimal`, `point`, `vertex_color`, `vr_default`, and
   `shadow_catcher`.
 
 To locate the installed shader directory:
@@ -98,7 +99,7 @@ Each parameter takes:
 | `default` | Required. The value the parameter takes when a config does not assign it. This is the pack's only default: the renderer applies it. |
 | `minimum`, `maximum` | Optional inclusive bounds of an int or float, checked at assignment. |
 | `values` | Required for an enum: the allowed strings. |
-| `define` | Variants only. A bool variant defines its name when true; an int or float variant defines `NAME value`; an enum variant maps each value to a definition (`""` defines nothing). |
+| `define` | Variants only. Required for `bool`, `int`, and `float` variants (a bool defines `NAME` when true; int/float define `NAME value`); for `enum`, maps each value to a definition (`""` defines nothing). |
 | `description` | Optional one-sentence text, reported through `RenderConfig.parameters`. |
 
 `presets` maps a preset name to parameter assignments:
@@ -177,8 +178,13 @@ and data inspection:
 
 ```python
 camera.set_property("exposure", 1.0)
-camera.set_property("toneMapper", 2)  # 0: gamma 2.2, 1: sRGB, 2: ACES + sRGB
+camera.set_property("toneMapper", 2)
 ```
+
+`toneMapper` selects the curve: `0` gamma 2.2, `1` sRGB, `2` ACES fitted + sRGB
+(the default), `3` Khronos PBR Neutral + sRGB, `4` AgX + sRGB and `5` Filmic +
+sRGB (Hable). The parameter's `description` in `pack.json`, reported through
+`RenderConfig.parameters`, spells out the same list.
 
 These are uniform parameters of the pack's `pack.json`, applied from the
 `RenderConfig` at creation; `camera.set_property` overrides one at runtime.
@@ -198,9 +204,9 @@ lighting, visible dielectric reflections, and a sky/ground background instead
 of sampling the renderer's black placeholder cubemap. Calling
 `scene.set_environment_map(...)` replaces this fallback.
 
-The default raster shader also applies screen-space ambient occlusion (SSAO) to
-indirect light. Its camera properties can be tuned per camera, or the effect
-can be disabled by setting its strength to zero:
+The default raster shader applies half-resolution Ground-Truth Ambient Occlusion
+(GTAO) to indirect light. Its camera properties can be tuned per camera, or the
+effect can be disabled by setting its strength to zero:
 
 ```python
 camera.set_property("ambientOcclusionStrength", 0.65)
@@ -208,7 +214,10 @@ camera.set_property("ambientOcclusionRadius", 0.3)  # scene units
 # camera.set_property("ambientOcclusionStrength", 0.0)
 ```
 
-SSAO supplies local contact shading, but cast shadows still require a light
+The built-in `default` and `vr_default` packs run the `ao` pass (`ao.vert` /
+`ao.frag`, writing `AmbientOcclusion` at `ceil(W/2) × ceil(H/2)`) between `gbuffer`
+and `deferred`; `deferred.frag` filters it against depth and upsamples it. AO
+supplies local contact shading, but cast shadows still require a light
 created with `shadow=True`. A useful starting point for a meter-scale robotics
 scene is:
 
@@ -219,9 +228,29 @@ scene.add_directional_light(
 )
 ```
 
-`RenderMaterial()` defaults to a neutral white dielectric with `specular=0.5`
-and `roughness=0.45`, so adding a color or color texture retains a useful PBR
-response. Primitive visuals that omit a material use a light blue-gray variant.
+With many small cameras, such as a `RenderCameraGroup` over hundreds of
+environments, GTAO and the directional shadow cascades are the largest costs of
+the `default` pack. Setting `ambientOcclusionStrength` to `0` on the cameras'
+`RenderConfig` skips the GTAO work, and `shadow_cascades=1` renders one shadow
+map over the light's whole `shadow_scale` instead of 3 nested ones, at a third
+of the shadow passes and memory (a 2048 map takes 16 MiB per cascade per
+scene), with coarser shadows near the light's origin:
+
+```python
+config = sapien.render.RenderConfig("default")
+config["ambientOcclusionStrength"] = 0.0
+scene.add_directional_light([1, 1, -1], [2.0, 1.9, 1.8], shadow=True, shadow_cascades=1)
+```
+
+On an RTX 3090, 256 environments with one shadowed directional light and
+128×128 cameras take 22.2 ms per frame with the defaults, 17.9 ms with one
+cascade and 14.7 ms with both changes. 1024 environments at `shadow_map_size=2048`
+need 48 GiB of shadow maps with 3 cascades and fit in 24 GiB only with one.
+
+`RenderMaterial()` defaults to a neutral white dielectric with `specular_weight=1.0`,
+`ior=1.5` (a normal-incidence reflectance of 0.04) and `roughness=0.45`, so adding a color or
+color texture retains a useful PBR response. Primitive visuals that omit a material use a
+light blue-gray variant.
 `Scene.add_ground` and `Scene.add_heightfield` instead use a subtle mipmapped
 checker with `roughness=0.6` for scale cues and broader floor reflections.
 Explicit render materials are never modified.
@@ -237,11 +266,19 @@ passes. The default pack currently contains files such as:
 
 - `gbuffer.vert` and `gbuffer.frag` for opaque geometry;
 - `gbuffer1.vert` and `gbuffer1.frag` for transparent geometry;
-- `shadow.vert` for shadow maps;
+- `shadow.vert` and `shadow.frag` for shadow maps (a depth-only pass, so it can only
+  alpha-test the material's coverage: `materialCoversOpaquePass` in `common/material.glsl`
+  keeps a fragment whose coverage reaches one half, which cuts out `MASK` holes and drops the
+  `BLEND` texels below the threshold);
 - `deferred.vert` and `deferred.frag` for deferred lighting;
 - `composite.vert` and `composite0.frag` for tone mapping and the display
   targets;
 - `point.*` and `line.*` for point and line rendering.
+
+`vr_default` and `point` reuse `default`'s sources: most of their files are one-line
+`#include "../default/..."` entries, and the shader bodies they share live in
+`default/*.glsl`. Includes resolve relative to the including file, so a pack copied
+from one of them needs those `default` files too.
 
 Render targets are named by the GLSL output name without the `out` prefix. For
 example, `outColor` is read as `camera.get_picture("Color")`. Use
@@ -264,19 +301,39 @@ and `get_color_rgba` helpers. `get_picture_cuda` returns a
 ## Common uniform sets
 
 The default rasterization shader pack uses include files that define the current
-uniform-buffer names and binding layout:
+descriptor-set names and binding layout:
 
 - `camera_set.glsl` defines `CameraBuffer` / `cameraBuffer` with
   `viewMatrix`, `projectionMatrix`, inverse matrices, width, and height.
-- `object_set.glsl` defines `ObjectTransformBuffer` /
-  `objectTransformBuffer` and `ObjectDataBuffer` / `objectDataBuffer`.
-  Object data includes `segmentation`, `transparency`, and `shadeFlat`.
-- `material_set.glsl` defines `MaterialBuffer` / `materialBuffer` and
-  texture samplers for base color, roughness, normal, metallic, emission, and
-  transmission maps.
-- `scene_set.glsl` defines `SceneBuffer` / `sceneBuffer`,
-  `ShadowBuffer` / `shadowBuffer`, shadow-map samplers, the environment
-  sampler, and the BRDF lookup texture.
+- `common/scene.glsl` defines the scene-wide set of objects, materials and
+  textures; see [Raster shader pack interface](#raster-shader-pack-interface-scene-wide-descriptor-set).
+- `scene_set.glsl` defines the lights and shadows: `SceneBuffer` / `sceneBuffer`
+  (`ambientLight`), the uniform buffers `PointLights`, `DirectionalLights` and
+  `SpotLights` (records of `common/light_data.glsl`, shared with the ray-tracing
+  packs), `ShadowBuffer` / `shadowBuffer`, the shadow-map samplers, the
+  environment sampler and the BRDF lookup texture.
+
+The renderer sets the light counts as specialization constants:
+`NUM_POINT_LIGHTS`, `NUM_DIRECTIONAL_LIGHTS` and `NUM_SPOT_LIGHTS` size the
+light arrays (each holds one entry more, so none is empty) and bound the
+lighting loops, and a change of count rebuilds the pipelines. There is no fixed
+limit on the number of lights of a kind; a scene whose lights of one kind
+exceed the device's uniform-buffer range (65536 bytes on NVIDIA: 2047 point or
+directional, or 371 spot and textured lights) raises `RuntimeError`. Within
+each kind the lights that cast shadows come first and use the shadow map of the
+same index; their number is `NUM_POINT_LIGHT_SHADOWS`,
+`NUM_DIRECTIONAL_LIGHT_SHADOWS` or `NUM_SPOT_LIGHT_SHADOWS`, bounded by the
+shadow-map arrays of the pack. The `NUM_TEXTURED_LIGHT_SHADOWS` textured lights
+follow the `NUM_SPOT_LIGHTS` spot lights in `SpotLights`.
+`common/raster_lighting.glsl` sums the direct light of all of them
+(`sapienAddDirectLighting`) for the passes of the built-in packs. Each
+shadow-casting directional light uses 1 to 3 concentric shadow cascades (its
+`shadow_cascades`, default 3), one layer each of a `sampler2DArray`
+(`samplerDirectionalLightDepths[N]`). `ShadowBuffer.directionalLightBuffers`
+keeps 3 entries per light, of which the first `shadow_cascades` are written,
+finest first; a shader reads the count with `textureSize(sampler, 0).z`. This
+matches point lights' `samplerCube` and `6 * N` entries in `pointLightBuffers`;
+shadow maps are owned by the scene and shared across cameras.
 
 When writing a custom shader pack, keep these names and layouts compatible with
 the renderer code or copy and modify the provided include files.
@@ -332,16 +389,95 @@ pack nor one of its post-processing passes declares raises `RuntimeError`
 naming the key and the pack, instead of being silently dropped.
 
 The ray-generation shader declares storage images such as `outHdrColor`,
-`outAlbedo`, `outNormal`, `outSegmentation`, `outRadiance`, and
-`outPosition`. Read them from Python by target name after `take_picture`.
+`outAlbedo`, `outNormal`, `outSegmentation`, `outRadiance`, `outPosition`,
+`outDepth`, `outMotionVector`, `outEmission`, `outDiffuseDirect`,
+`outSpecularDirect`, `outDiffuseIndirect`, and `outSpecularIndirect` (with
+previous-frame transforms in `PrevTlasInstances` at scene binding 20). Read
+them from Python by target name after `take_picture`.
+
+The scene set (`rt/scene_set.glsl`) holds one record per material of the scene in
+`materials.m[]`: the `Material` of the rasterization packs
+(`common/material.glsl`), selected by `GeometryInstance.materialIndex`. Its texture
+fields are slots of the bindless `textures[]`, `-1` for none:
+
+```glsl
+Material mat = materials.m[geometryInstances.i[instanceId].materialIndex];
+vec4 albedo = mat.baseColor;
+if (mat.baseColorTexture >= 0)
+  albedo *= texture(textures[nonuniformEXT(mat.baseColorTexture)],
+                    materialUV(mat.textureTransforms[0], uv));
+```
+
+`common/openpbr.glsl` turns a record into OpenPBR shading parameters
+(`openpbrSurface`) and evaluates (`openpbrEvalReflection`), samples (`openpbrSample`) and
+gives the pdf (`openpbrPdfReflection`) of its lobes in a local shading frame; the `rt`,
+`shadow_catcher` and `rt_batch` packs all shade with it. `batch.comp` declares the same
+`Materials` block (binding 5 of its scene set). Editing a material restarts accumulation.
+Giving a material a texture none of the scene's materials used before rebuilds the scene's
+ray-tracing tables before the next frame; a batched group cannot grow its `textures[]`
+after `gpu_init()` and raises `RuntimeError` instead.
+
+A ray-tracing pack needs `camera.rgen`, `camera.rmiss`, `camera.rchit` and
+`camera.rahit`; `point.rint` with `point.rchit` adds point sets, and an optional
+`shadow.rmiss` becomes miss shader 1. The built-in `rt` and `shadow_catcher` packs
+trace shadow rays inline with a ray query from the closest-hit shader
+(`common/rt_shadow.glsl`, `traceShadowTransmittance`) and have no `shadow.rmiss`: a
+`traceRayEXT` from the closest-hit shader suspends it and moves its whole state (the
+surface's OpenPBR material and the payload) through the ray-tracing stack for every
+shadow ray, which cost about five times as much per sample.
+
+The camera ray's payload (`rt/ray.glsl`) carries only the path state. The closest-hit
+or miss shader that finds the first surface a pixel's first sample sees writes that
+surface's `outAlbedo`, `outNormal`, `outPosition`, `outDepth`, `outMotionVector` and
+`outSegmentation` itself (`rt/outputs.glsl`, `writeGeometricAovs`) when `camera.rgen`
+sets the payload's `recordAovs`. A pack doing the same must give its camera and output
+sets to the closest-hit and miss stages too, as the renderer's descriptor-set layouts
+do: each payload word is copied through the ray-tracing stack at every trace call, so
+returning these outputs in the payload made every bounce slower.
+
+The renderer compiles its ray-tracing pack once per combination of what the scene
+contains: it defines `SAPIEN_NO_COAT`, `SAPIEN_NO_FUZZ`, `SAPIEN_NO_TRANSMISSION` (no
+transmission weight or texture) and `SAPIEN_NO_ANISOTROPY` when no material of the
+scene uses that OpenPBR feature, and `SAPIEN_NO_POINT_LIGHTS`,
+`SAPIEN_NO_DIRECTIONAL_LIGHTS`, `SAPIEN_NO_SPOT_LIGHTS` (spot and textured lights),
+`SAPIEN_NO_PARALLELOGRAM_LIGHTS`, `SAPIEN_NO_ENVIRONMENT_SAMPLING` (no environment map)
+and `SAPIEN_NO_EMISSIVE_SAMPLING` (no emissive material) when it has none of that light.
+`openpbrSurface` and the light loops of `rt/shading.glsl` then replace the parameter or
+count by the value it has anyway, so the image does not change while the compiler drops
+the unused code. A scene that gains or loses such a feature recompiles the pack and
+rebuilds the camera's ray-tracing resources on its next frame, as a scene change does.
+Custom packs may test the same defines.
 
 ## Post-processing passes
 
 `"post"` in `pack.json` lists compute passes that run in the listed order, each
 reading the colour the previous one wrote. A pass `name` is the file
 `<pack>/post/<name>.comp` if the pack ships it, else the built-in
-`vulkan_shader/post/<name>.comp`. The built-in pass is `tonemap` (exposure, tone
-curve, display encoding; parameters `exposure` and `toneMapper`).
+`vulkan_shader/post/<name>.comp`.
+
+The built-in passes, in chain order for the `rt` pack, are:
+
+| Pass | Effect | Parameters (neutral value) |
+|---|---|---|
+| `bloom` | soft-knee thresholded gaussian glow added in linear HDR | `bloomIntensity` (0, off), `bloomThreshold` (1), `bloomRadius` (4 px, 0.5–8), `bloomKnee` (0.5) |
+| `color_grade` | EV exposure, Bradford white balance, ASC CDL, contrast, saturation | `exposureEV` (0), `whiteBalanceTemp` (6500 K), `whiteBalanceTint` (0), `contrast` (1), `saturation` (1), `cdlSlope` (1), `cdlOffset` (0), `cdlPower` (1) |
+| `tonemap` | exposure, tone curve, display encoding | `exposure` (1), `toneMapper` (2) |
+| `lens` | Brown-Conrady distortion, chromatic aberration, vignette, film grain, sensor noise | `lensDistortionK1` (0), `lensDistortionK2` (0), `chromaticAberration` (0), `vignetteStrength` (0), `vignetteSmoothness` (0.5), `filmGrain` (0), `sensorReadNoise` (0), `sensorShotNoise` (0), `noiseSeed` (0) |
+| `fxaa` | FXAA 3.11 edge smoothing on display-referred colour | `fxaaEdgeThreshold` (0.125), `fxaaSubpix` (0.75) |
+
+The chain seeds each pass's parameters with the values that leave a pass at its
+default effect, so a pass listed without its parameters declared in `pack.json`
+still runs at that effect and a pass the shader declares but `pack.json` does not
+is simply not tunable: to expose a parameter, declare it as a uniform parameter of
+`pack.json`. `bloom`, `color_grade` and `lens` are then identity at their seeded
+values (`bloomIntensity` 0, `exposureEV` 0, `lensDistortionK1` 0, ...), while
+`fxaa` smooths edges (`fxaaEdgeThreshold` 0.125, `fxaaSubpix` 0.75) and `tonemap`
+applies its curve (`exposure` 1, `toneMapper` 2). A seeded value that is not zero
+(`cdlSlope`, `toneMapper`, …) therefore never falls back to the zero-filled push
+constant. Every lens effect is radial in pixels, so the
+distortion, the chromatic aberration and the vignette are circular on
+non-square images; `chromaticAberration` scales the green pixel radius by
+`1 ± 2 ×` its value for the red and blue channels.
 
 | Pack | First pass reads | Last pass writes |
 |---|---|---|
@@ -383,6 +519,9 @@ void main() {
   `RenderConfig` or `camera.set_property`. Changing one keeps the samples a
   ray-tracing camera accumulated and does not rebuild rasterization pipelines.
   A name used by several passes is one parameter.
+- A pass's push-constant member that `pack.json` does not declare is not
+  tunable, so a pass is only adjustable through the parameters its pack
+  declares; the built-in passes keep their neutral defaults when undeclared.
 - Dispatch covers the image rounded up to the local size, so skip pixels
   outside it as above.
 
@@ -452,8 +591,10 @@ camera group because it selects shader source:
 
 - `visibility` (`SHADING_VISIBILITY`) — primary ray only; albedo, depth, normal, position,
   segmentation.
-- `lambert` (`SHADING_LAMBERT`, the default) — emission + albedo·(ambient + Σ lights N·L).
-- `pbr` (`SHADING_PBR`) — adds the GGX specular lobe of `common/bsdf.glsl`.
+- `lambert` (`SHADING_LAMBERT`, the default) — emission + the base's diffuse lobe under the
+  ambient light and every light.
+- `pbr` (`SHADING_PBR`) — every lobe of the OpenPBR material (`common/openpbr.glsl`): fuzz,
+  coat, metal, specular and diffuse.
 
 ```python
 config = sapien.render.RenderConfig("rt_batch", preset="pbr")
@@ -461,13 +602,19 @@ config["shadows"] = True    # the `shadows` bool variant defines SHADOWS
 config["maxShadowLights"] = 2
 ```
 
-The `shadows` bool variant casts a hard shadow ray for each of the first
-`maxShadowLights` (default 4) lights facing the surface point; later lights are
-unshadowed. The `spp` uniform supersamples the primary ray with a fixed,
+The `shadows` bool variant casts a shadow ray for each of the first
+`maxShadowLights` (default 4) lights facing the surface point, respecting
+`alpha_mode`, base-colour alpha, and `object.transparency` (`visibility`);
+later lights are unshadowed. Coverage is decided per shape (stacked shapes of one
+body decide independently), and camera and shadow rays draw independent decisions
+from the same fixed hash of pixel, sample, triangle and shape, so a frame repeats
+exactly. A covered front face blocks, and so do both faces of a two-sided or
+thin-walled material; the back face of an opaque one-sided material is ignored, as
+for the camera ray. Points are spheres and cast round shadows. The `spp` uniform supersamples the primary ray with a fixed,
 deterministic Halton pattern; there is no accumulation and no denoiser, and there is
-no `SPP` preprocessor definition. The pure BSDF functions live in
-`vulkan_shader/common/bsdf.glsl`, shared with the `rt` pack, so a custom batched pack
-and the `rt` pack shade identically when they use the same tier.
+no `SPP` preprocessor definition. The BSDF lives in `vulkan_shader/common/openpbr.glsl`,
+shared with the `rt` pack, so a custom batched pack and the `rt` pack shade a surface under
+a light identically.
 
 ## Changing target formats
 
@@ -483,8 +630,10 @@ camera = scene.add_camera(
 camera.get_picture("Color").dtype  # uint8
 ```
 
-Ray-tracing packs write their targets as storage images, so `picture_formats`
-is rasterization-only and raises on an RT config.
+Standalone ray-tracing packs (`rt`, `shadow_catcher`) write fixed-format storage
+images, so `picture_formats` raises on them; rasterization packs and `rt_batch`
+(via `<NAME>_FORMAT_<FORMAT>` defines, e.g. `{"Color": "r32g32b32a32Sfloat"}`)
+both support `picture_formats`.
 
 ## Tips for custom packs
 
@@ -535,11 +684,39 @@ if (material.baseColorTexture >= 0)
   albedo *= texture(textures[nonuniformEXT(material.baseColorTexture)], uv);
 ```
 
-`Material` is 256 bytes: the first 160 bytes are the previous `MaterialBuffer`, followed by
-six texture indices (`-1` = none) and a reserved tail. `textures[]` has `max_num_textures`
+`Material` is 512 bytes (`common/material.glsl`, `svulkan2/scene/material_data.h`): the first
+batch of the OpenPBR Surface 1.1 parameters, seven texture slots (`-1` = none; base colour,
+roughness, normal, metallic, emission, transmission, occlusion) with their UV transforms, and
+a reserved tail for the OpenPBR parameters to come. Read a texture's UV with
+`materialUV(material.textureTransforms[slot], uv)`.
+
+The rasterization packs (`common/raster_material.glsl`) keep their base BRDF (Lambert plus
+GGX) with the base colour times `baseWeight` and the F0 `materialDielectricF0` of `ior` and
+`specularWeight` tinted by `specularColor` (or the base colour scaled by `specularWeight` for
+metals), and lay the OpenPBR fuzz and coat of `common/openpbr.glsl` over it by albedo scaling,
+for every light and for the image-based and ambient light; a material without coat or fuzz
+takes exactly the base path. Anisotropy is averaged into the roughness, and transmission is
+shaded by the ray-tracing packs only. The occlusion texture darkens the ambient and
+image-based light. The deferred packs carry the occlusion in the alpha channel of `Specular`
+and the rest in the `uvec4` target `Material` (`sapienPackMaterial` in the G-buffer pass,
+`sapienUnpackMaterial` in the lighting pass, sampled as `usampler2D samplerMaterial`); a
+custom deferred pack that wants the layers declares both. `textures[]` has `max_num_textures`
 slots (`sapien.render.set_global_config`, default 512); slot 0 always holds the white
 default texture, and a scene that needs more distinct textures raises `RuntimeError`.
 `materials[]` grows with the scene. Line and point sets have no material.
+
+Alpha modes: `materialCoverage(material, texelAlpha)` turns `base_color.a` (times the base
+colour texture's alpha) into geometry coverage — `alpha_mode` `0` always 1, `1` (`"mask"`) 0 or
+1 at `alphaCutoff`, `2` (`"blend"`) the alpha itself. A pass that can blend (the forward
+G-buffer pass of `minimal` and `trivial`, the transparent pass of a deferred pack) writes that
+coverage as alpha and lets the pipeline blend with `SrcAlpha`/`OneMinusSrcAlpha`. A pass that
+cannot blend or vary depth — the opaque G-buffer pass of a deferred pack and any `shadow.frag`
+— calls `materialCoversOpaquePass(material, texelAlpha)` instead, the alpha test at one half,
+and discards the fragment otherwise; it must also write an alpha of 1, since the deferred
+lighting pass reads only RGB. The renderer routes a shape by its base-colour factor alpha
+(`SVMetallicMaterial::getOpacity`), so only `BLEND` factors at or above 1 with a partially
+transparent texture reach an opaque pass, where the alpha test is the usual approximation.
+Reuse both helpers rather than open-coding the threshold.
 
 Per-object custom fields are declared with
 `#define SAPIEN_CUSTOM_OBJECT_DATA struct CustomObjectData { ... };` before the include in

@@ -6,7 +6,14 @@
 #include <atomic>
 #include <map>
 #include <mutex>
+#include <utility>
 struct CUstream_st;
+
+namespace svulkan2 {
+namespace scene {
+struct RasterShadowMaps;
+}
+} // namespace svulkan2
 
 namespace sapien {
 namespace sapien_renderer {
@@ -82,6 +89,10 @@ public:
   /** device pointer of `camera`'s camera data, where the CUDA pose kernels write its view
    *  matrices: its renderer's camera buffer, or its row of the group renderer's camera table */
   void *internalGetCameraCudaBuffer(SapienRenderCameraComponent &camera);
+  /** float offsets of prevViewMatrix/prevViewMatrixInverse in that camera data, {-1, -1} when the
+   *  buffer has no prev slots (raster camera buffers, batched camera rows) */
+  std::pair<int, int>
+  internalGetCameraPrevViewOffsets(SapienRenderCameraComponent &camera);
 
   ~BatchedCamera();
 
@@ -116,12 +127,26 @@ private:
   CudaArray mCudaRowCameraDataBuffer;
   // camera state versions covered by the last CPU upload, parallel to mCameras
   std::vector<uint64_t> mUploadedStateVersions;
+  // a cpu-mode camera whose last upload still left prev != view: the next update uploads the
+  // settled matrices so a camera that stopped moving reports zero MotionVector
+  std::vector<bool> mPendingMotionSettle;
 
   // re-records mCommandBuffer against the cameras' current render target images
   void recordCopyCommands();
+  // records shared shadow passes, all raster camera passes, and target copies into mCommandBuffer
+  void recordGroupedRasterCommands();
   // images referenced by the recorded copy commands; a renderer rebuild replaces the
   // render targets and requires re-recording
   std::vector<vk::Image> mRecordedCopyImages;
+
+  struct GroupedShadowScene {
+    std::shared_ptr<svulkan2::scene::Scene> scene;
+    std::shared_ptr<svulkan2::scene::RasterShadowMaps> shadowMaps;
+    bool wantsPointShadow{false};
+  };
+  bool mAllRaster{false};
+  bool mGroupCommandBufferRecorded{false};
+  std::vector<GroupedShadowScene> mGroupedShadowScenes;
 
   std::unique_ptr<svulkan2::core::CommandPool> mCommandPool;
   vk::UniqueCommandBuffer mCommandBuffer;
@@ -156,9 +181,10 @@ public:
 
   /** One-time initialization and seal: resolves output render scenes, parses camera
    *  and light pose modes, prepares camera resources, takes the CPU snapshots, seeds
-   *  cuda-camera pose rows, seals pose ownership, and freezes topology. Configure
-   *  pose sources, pose modes, and camera groups before calling; steady state
-   *  afterwards is update() + capture only. */
+   *  cuda-camera pose rows, seals pose ownership and per-body draw state, and freezes
+   *  topology. Configure pose sources, pose modes, camera groups, and per-body draw state
+   *  (visibility, shading_mode, cast_shadow) before calling; steady state afterwards is
+   *  update() + capture only. */
   void gpuInit();
   bool isGpuInitialized() const { return mGpuInitialized; }
 
@@ -221,6 +247,10 @@ private:
   // Pose bindings and static snapshots sealed at gpuInit(); released on destruction.
   std::vector<std::shared_ptr<RenderShape>> mSealedShapes;
   std::vector<std::shared_ptr<SapienRenderBodyComponent>> mSealedStaticBodies;
+  // Draw-state seals: per-body visibility, shading_mode, and cast_shadow are baked into
+  // recorded passes, object tables, and acceleration structures at gpuInit(); setters raise
+  // while sealed.
+  std::vector<std::shared_ptr<SapienRenderBodyComponent>> mSealedGroupStateBodies;
   std::vector<std::shared_ptr<PointCloudComponent>> mSealedPointClouds;
   std::vector<std::shared_ptr<SapienRenderLightComponent>> mSealedLights;
   // scene light state versions covered by the last CPU upload, parallel to
@@ -231,6 +261,10 @@ private:
   int mCameraCount{0};
   bool mRequiresPrimaryPoseSource{false};
   CudaArray mCudaCameraDataBuffer;
+  // true until the first update_render() after gpu_init() ran the camera pose kernels: their prev
+  // view slots are then seeded with the view they write, so the first rendered frame reports no
+  // camera motion whatever pose gpu_init() snapshotted
+  bool mSeedCameraPrevView{false};
 
   CUstream_st *mCudaStream{nullptr};
 

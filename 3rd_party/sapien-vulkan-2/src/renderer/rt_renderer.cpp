@@ -6,6 +6,7 @@
 #include "svulkan2/resource/manager.h"
 #include "svulkan2/shader/rt.h"
 #include <map>
+#include <optional>
 #include <utility>
 
 namespace svulkan2 {
@@ -26,8 +27,6 @@ RTRenderer::RTRenderer(std::shared_ptr<core::Context> context, std::string const
   }
   mShaderPack = resource::SVResourceManager::Get()->CreateRTShaderPack(shaderDir, mShaderDefines);
 
-  mMaterialBufferLayout = mShaderPack->getMaterialBufferLayout();
-  mTextureIndexBufferLayout = mShaderPack->getTextureIndexBufferLayout();
   mGeometryInstanceBufferLayout = mShaderPack->getGeometryInstanceBufferLayout();
   mCameraBufferLayout = mShaderPack->getCameraBufferLayout();
   mObjectBufferLayout = mShaderPack->getObjectBufferLayout();
@@ -41,12 +40,6 @@ RTRenderer::RTRenderer(std::shared_ptr<core::Context> context, std::string const
   mCustomPropertiesFloat["focusPlane"] = 1.f;
 
   mPostChain = std::make_unique<PostChain>(mContext, postPasses, mShaderDefines);
-  if (mPostChain->getPropertyType("toneMapper") == CustomPropertyType::eInt) {
-    mPostChain->setProperty("toneMapper", 2);
-  }
-  if (mPostChain->getPropertyType("exposure") == CustomPropertyType::eFloat) {
-    mPostChain->setProperty("exposure", 1.f);
-  }
 
   mSceneAccessFence =
       mContext->getDevice().createFenceUnique({vk::FenceCreateFlagBits::eSignaled});
@@ -69,6 +62,9 @@ void RTRenderer::setScene(std::shared_ptr<scene::Scene> scene) {
     return;
   }
   if (mScene) {
+    if (mSceneAccessFence && mContext->isVulkanAvailable()) {
+      auto _ = mContext->getDevice().waitForFences(mSceneAccessFence.get(), VK_TRUE, UINT64_MAX);
+    }
     mScene->unregisterAccessFence(mSceneAccessFence.get());
   }
 
@@ -83,7 +79,6 @@ void RTRenderer::setScene(std::shared_ptr<scene::Scene> scene) {
 
 void RTRenderer::prepareObjects() {
   auto objects = mScene->getObjects();
-  // auto objects = mScene->getVisibleObjects();
   mObjectBuffer = core::Buffer::Create(
       *mContext, std::max(size_t(1), objects.size()) * mObjectBufferLayout.size,
       vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferDst,
@@ -92,7 +87,6 @@ void RTRenderer::prepareObjects() {
 
 void RTRenderer::updateObjects() {
   auto objects = mScene->getObjects();
-  // auto objects = mScene->getVisibleObjects();
 
   uint32_t segOffset = mObjectBufferLayout.elements.at("segmentation").offset;
   uint32_t transparencyOffset = mObjectBufferLayout.elements.at("transparency").offset;
@@ -116,6 +110,29 @@ void RTRenderer::updateObjects() {
   mObjectBuffer->unmap();
 }
 
+ShaderDefines RTRenderer::sceneShaderDefines() {
+  ShaderDefines defines = mShaderDefines;
+  auto absent = [&](bool present, char const *name) {
+    if (!present) {
+      defines[name] = "";
+    }
+  };
+  auto materials = mScene->getRTMaterialFeatures();
+  absent(materials.coat, "SAPIEN_NO_COAT");
+  absent(materials.fuzz, "SAPIEN_NO_FUZZ");
+  absent(materials.transmission, "SAPIEN_NO_TRANSMISSION");
+  absent(materials.anisotropy, "SAPIEN_NO_ANISOTROPY");
+  // the light counts of updatePushConstant() and the tables of IntegratorTables::build
+  absent(!mScene->getPointLights().empty(), "SAPIEN_NO_POINT_LIGHTS");
+  absent(!mScene->getDirectionalLights().empty(), "SAPIEN_NO_DIRECTIONAL_LIGHTS");
+  absent(!mScene->getSpotLights().empty() || !mScene->getTexturedLights().empty(),
+         "SAPIEN_NO_SPOT_LIGHTS");
+  absent(!mScene->getParallelogramLights().empty(), "SAPIEN_NO_PARALLELOGRAM_LIGHTS");
+  absent(mEnvironmentMap != nullptr, "SAPIEN_NO_ENVIRONMENT_SAMPLING");
+  absent(materials.emission, "SAPIEN_NO_EMISSIVE_SAMPLING");
+  return defines;
+}
+
 void RTRenderer::prepareRender(scene::Camera &camera) {
   bool sceneExternallyOwned = mScene->hasExternalTransformOwnership();
   bool effectiveExternalUpdates = mExternalTransformUpdates || sceneExternallyOwned;
@@ -135,11 +152,40 @@ void RTRenderer::prepareRender(scene::Camera &camera) {
     mRequiresRebuild = true;
   }
 
+  // Wait for any previous trace submission from this renderer before mutating camera/object
+  // buffers, push constants, or re-recording mRenderCommandBuffer (and before resetting the fence).
+  if (mSceneAccessFence) {
+    if (mContext->getDevice().waitForFences(mSceneAccessFence.get(), VK_TRUE, UINT64_MAX) !=
+        vk::Result::eSuccess) {
+      throw std::runtime_error("failed to wait for previous ray tracing frame");
+    }
+  }
+
   // A batched camera can render a SceneGroup while remaining attached to its
   // original scene. RT resources must be built for the renderer's scene,
   // which is also the scene consumed by prepareScene().
   auto scene = mScene;
-  if (mSceneVersion != scene->getVersion()) {
+  // another renderer of the scene may have replaced its tables (a material gained a texture)
+  if (mSceneVersion != scene->getVersion() || mRTTablesVersion != scene->getRTTablesVersion()) {
+    mRequiresRebuild = true;
+  }
+
+  // material edits repack the scene's materials[]; one adding a texture rebuilds the tables
+  bool emissionChanged = false;
+  std::optional<scene::Scene::RTMaterialVersions> pendingMaterialVersions;
+  if (!mRequiresRebuild) {
+    auto materials = scene->uploadRTMaterials();
+    if (!materials) {
+      mRequiresRebuild = true;
+    } else {
+      mAccumulationDirty |= materials->content != mMaterialVersions.content;
+      emissionChanged = materials->emission != mMaterialVersions.emission;
+      pendingMaterialVersions = *materials;
+    }
+  }
+
+  // a light kind or material feature that appeared or vanished changes the compiled shaders
+  if (!mRequiresRebuild && sceneShaderDefines() != mPipelineDefines) {
     mRequiresRebuild = true;
   }
 
@@ -148,18 +194,29 @@ void RTRenderer::prepareRender(scene::Camera &camera) {
 
     {
       SVULKAN2_PROFILE_BLOCK("Build RT acceleration structures");
-      scene->buildRTResources(mMaterialBufferLayout, mTextureIndexBufferLayout,
-                              mGeometryInstanceBufferLayout,
+      scene->buildRTResources(mGeometryInstanceBufferLayout,
                               mEffectiveExternalTransformCudaInterop);
     }
+    mRTTablesVersion = scene->getRTTablesVersion();
+    // A texture new to this scene invalidates its tables even when the scene topology is
+    // unchanged. uploadRTMaterials() reports that by clearing mRTResourcesVersion; finish the
+    // repack now instead of tracing this frame with the previous materials and descriptors.
+    auto materialVersions = scene->uploadRTMaterials();
+    if (!materialVersions) {
+      scene->buildRTResources(mGeometryInstanceBufferLayout,
+                              mEffectiveExternalTransformCudaInterop);
+      mRTTablesVersion = scene->getRTTablesVersion();
+      materialVersions = scene->uploadRTMaterials();
+    }
+    mMaterialVersions = materialVersions.value_or(scene::Scene::RTMaterialVersions{});
 
+    mPipelineDefines = sceneShaderDefines();
     mShaderPackInstance = std::make_shared<shader::RayTracingShaderPackInstance>(
         mContext,
         shader::RayTracingShaderPackInstanceDesc{
             .shaderDir = mShaderDir,
-            .defines = mShaderDefines,
+            .defines = mPipelineDefines,
             .maxMeshes = static_cast<uint32_t>(mScene->getRTVertexBuffers().size()),
-            .maxMaterials = static_cast<uint32_t>(mScene->getRTMaterialBuffers().size()),
             .maxTextures = static_cast<uint32_t>(mScene->getRTTextures().size()),
             .maxPointSets = static_cast<uint32_t>(mScene->getRTPointSetBuffers().size())});
     prepareOutput();
@@ -177,6 +234,18 @@ void RTRenderer::prepareRender(scene::Camera &camera) {
 #endif
 
     mSceneVersion = scene->getVersion();
+  } else if (emissionChanged) {
+    // the emissive light-sampling tables hold the radiance of the materials; prepareScene()
+    // replaces the Objects buffer, and only updateObjects() fills the object metadata it holds
+    //
+    // A throw here leaves the tables half rebuilt: the frame fails, and committing the versions
+    // would make the next frame believe there is nothing to rebuild and bind the freed buffers.
+    // So the versions are committed only once both calls returned.
+    prepareScene();
+    updateObjects();
+    if (pendingMaterialVersions) {
+      mMaterialVersions = *pendingMaterialVersions;
+    }
   }
 
   if (mSceneRenderVersion != mScene->getRenderVersion() || mRequiresRebuild) {
@@ -201,11 +270,20 @@ void RTRenderer::prepareRender(scene::Camera &camera) {
     }
     mFrameCount = 0;
     mSceneRenderVersion = mScene->getRenderVersion();
+    if (pendingMaterialVersions) {
+      mMaterialVersions = *pendingMaterialVersions;
+    }
   } else if (mAccumulationDirty) {
     // a property that changes the estimate was edited: old samples no longer belong to it
     mFrameCount = 0;
+    if (pendingMaterialVersions) {
+      mMaterialVersions = *pendingMaterialVersions;
+    }
   } else {
     mFrameCount += 1;
+    if (pendingMaterialVersions) {
+      mMaterialVersions = *pendingMaterialVersions;
+    }
   }
   mAccumulationDirty = false;
 
@@ -391,6 +469,10 @@ void RTRenderer::recordRender() {
                                      mShaderPackInstance->getHitRegion(),
                                      mShaderPackInstance->getCallRegion(), mWidth, mHeight, 1);
 
+  // PrevTlasInstances is snapshotted once per render version right before the trace is submitted
+  // (Scene::submitPrevTLASSnapshot), so every camera of the scene reads the same previous frame
+  // and a second trace in one step does not see its own transforms as prev.
+
   // make sure ray tracing is done
 
 #ifdef SVULKAN2_CUDA_INTEROP
@@ -429,14 +511,14 @@ void RTRenderer::prepareOutput() {
   }
 
   // create images
-  std::vector<std::shared_ptr<resource::SVStorageImage>> images;
+  std::vector<std::pair<uint32_t, std::shared_ptr<resource::SVStorageImage>>> boundImages;
   for (auto &[bid, binding] : set.bindings) {
     if (binding.type == vk::DescriptorType::eStorageImage && binding.name.starts_with("out")) {
       std::string texName = binding.name.substr(3);
       auto image = mRenderImages[texName] = std::make_shared<resource::SVStorageImage>(
           mContext, texName, mWidth, mHeight, binding.format);
       mRTImages.push_back(image);
-      images.push_back(image);
+      boundImages.emplace_back(bid, image);
       image->createDeviceResources();
     }
   }
@@ -444,7 +526,7 @@ void RTRenderer::prepareOutput() {
   auto pool = mContext->createCommandPool();
   auto commandBuffer = pool->allocateCommandBuffer();
   commandBuffer->begin(vk::CommandBufferBeginInfo(vk::CommandBufferUsageFlagBits::eOneTimeSubmit));
-  for (auto image : images) {
+  for (auto &[bid, image] : boundImages) {
     image->getImage().transitionLayout(
         commandBuffer.get(), vk::ImageLayout::eUndefined, vk::ImageLayout::eGeneral, {},
         vk::AccessFlagBits::eShaderRead | vk::AccessFlagBits::eShaderWrite,
@@ -459,19 +541,21 @@ void RTRenderer::prepareOutput() {
   mOutputPool = std::make_unique<core::DynamicDescriptorPool>(
       mContext->getDevice2(),
       std::vector<vk::DescriptorPoolSize>{
-          {vk::DescriptorType::eStorageImage, static_cast<uint32_t>(images.size())}});
+          {vk::DescriptorType::eStorageImage, static_cast<uint32_t>(boundImages.size())}});
   mOutputSet = mOutputPool->allocateSet(mShaderPackInstance->getOutputSetLayout());
 
   // write descriptor sets
   std::vector<vk::WriteDescriptorSet> writeDescriptorSets;
   std::vector<vk::DescriptorImageInfo> imageInfos;
-  for (auto img : images) {
+  imageInfos.reserve(boundImages.size());
+  for (auto &[bid, img] : boundImages) {
     imageInfos.push_back(
         vk::DescriptorImageInfo(VK_NULL_HANDLE, img->getImageView(), vk::ImageLayout::eGeneral));
   }
-  for (uint32_t binding = 0; binding < imageInfos.size(); ++binding) {
+  for (size_t i = 0; i < boundImages.size(); ++i) {
     writeDescriptorSets.push_back(vk::WriteDescriptorSet(
-        mOutputSet.get(), binding, 0, vk::DescriptorType::eStorageImage, imageInfos.at(binding)));
+        mOutputSet.get(), boundImages[i].first, 0, vk::DescriptorType::eStorageImage,
+        imageInfos.at(i)));
   }
   mContext->getDevice().updateDescriptorSets(writeDescriptorSets, {});
 }
@@ -509,15 +593,10 @@ void RTRenderer::prepareScene() {
   vk::DescriptorBufferInfo objectBufferInfo(mObjectBuffer->getVulkanBuffer(), 0, VK_WHOLE_SIZE);
   vk::DescriptorBufferInfo geometryInstanceBufferInfo(mScene->getRTGeometryInstanceBuffer(), 0,
                                                       VK_WHOLE_SIZE);
-  vk::DescriptorBufferInfo textureIndexBufferInfo(mScene->getRTTextureIndexBuffer(), 0,
-                                                  VK_WHOLE_SIZE);
+  vk::DescriptorBufferInfo materialBufferInfo(mScene->getRTMaterialBuffer(), 0, VK_WHOLE_SIZE);
   vk::DescriptorBufferInfo pointInstanceBufferInfo(mScene->getRTPointInstanceBuffer(), 0,
                                                    VK_WHOLE_SIZE);
 
-  std::vector<vk::DescriptorBufferInfo> materialBufferInfos;
-  for (auto buffer : mScene->getRTMaterialBuffers()) {
-    materialBufferInfos.push_back({buffer, 0, VK_WHOLE_SIZE});
-  }
   std::vector<vk::DescriptorImageInfo> textureInfos;
   for (auto [view, sampler] : mScene->getRTTextures()) {
     textureInfos.push_back(
@@ -542,9 +621,9 @@ void RTRenderer::prepareScene() {
       std::vector<vk::DescriptorPoolSize>{
           {vk::DescriptorType::eAccelerationStructureKHR, asCount},
           {vk::DescriptorType::eStorageBuffer,
-           storageBufferCount +
-               static_cast<uint32_t>(materialBufferInfos.size() + vertexBufferInfos.size() +
-                                     indexBufferInfos.size())},
+           storageBufferCount + static_cast<uint32_t>(vertexBufferInfos.size() +
+                                                      indexBufferInfos.size() +
+                                                      pointsetBufferInfos.size())},
           {vk::DescriptorType::eCombinedImageSampler,
            textureCount + static_cast<uint32_t>(textureInfos.size())}});
   mSceneSet = mScenePool->allocateSet(mShaderPackInstance->getSceneSetLayout());
@@ -573,7 +652,8 @@ void RTRenderer::prepareScene() {
       {"EmissiveTriangles", wholeBuffer(*mIntegratorTables.emissiveBuffer)},
       {"EmissiveAlias", wholeBuffer(*mIntegratorTables.emissiveAliasBuffer)},
       {"EmissiveBase", wholeBuffer(*mIntegratorTables.emissiveBaseBuffer)},
-      {"TlasInstances", wholeBuffer(mScene->getTLAS()->getInstanceBuffer())}};
+      {"TlasInstances", wholeBuffer(mScene->getTLAS()->getInstanceBuffer())},
+      {"PrevTlasInstances", wholeBuffer(mScene->getRTPrevTLASInstanceBuffer())}};
 
   for (auto &[bid, binding] : set.bindings) {
     if (binding.name == "tlas") {
@@ -587,16 +667,10 @@ void RTRenderer::prepareScene() {
       writeDescriptorSets.push_back(vk::WriteDescriptorSet(mSceneSet.get(), bid, 0,
                                                            vk::DescriptorType::eStorageBuffer, {},
                                                            geometryInstanceBufferInfo, {}));
-    } else if (binding.name == "TextureIndices") {
+    } else if (binding.name == "Materials") {
       writeDescriptorSets.push_back(vk::WriteDescriptorSet(mSceneSet.get(), bid, 0,
                                                            vk::DescriptorType::eStorageBuffer, {},
-                                                           textureIndexBufferInfo, {}));
-    } else if (binding.name == "Materials") {
-      if (materialBufferInfos.size()) {
-        writeDescriptorSets.push_back(vk::WriteDescriptorSet(mSceneSet.get(), bid, 0,
-                                                             vk::DescriptorType::eStorageBuffer,
-                                                             {}, materialBufferInfos, {}));
-      }
+                                                           materialBufferInfo, {}));
     } else if (binding.name == "textures") {
       if (textureInfos.size()) {
         writeDescriptorSets.push_back(vk::WriteDescriptorSet(
@@ -732,6 +806,7 @@ void RTRenderer::render(scene::Camera &camera, std::vector<vk::Semaphore> const 
 
   prepareRender(camera);
 
+  mScene->submitPrevTLASSnapshot();
   mContext->getDevice().resetFences(mSceneAccessFence.get());
   mContext->getQueue().submit(mRenderCommandBuffer.get(), {}, {}, {}, mSceneAccessFence.get());
 
@@ -761,7 +836,11 @@ void RTRenderer::render(
 
   prepareRender(camera);
 
-  mContext->getQueue().submit(mRenderCommandBuffer.get(), {}, {}, {}, {});
+  mScene->submitPrevTLASSnapshot();
+  // Mirror the fence overload: the scene waits on this fence before it rewrites buffers the
+  // trace rays read, so this submit must signal it too.
+  mContext->getDevice().resetFences(mSceneAccessFence.get());
+  mContext->getQueue().submit(mRenderCommandBuffer.get(), {}, {}, {}, mSceneAccessFence.get());
 #ifdef SVULKAN2_CUDA_INTEROP
   if (mDenoiser) {
     mDenoiser->denoise(mRenderImages.at(mDenoiseColorName)->getImage(),
@@ -798,7 +877,8 @@ void RTRenderer::display(std::string const &imageName, vk::Image backBuffer, vk:
   renderTarget->getImage().transitionLayout(
       mDisplayCommandBuffer.get(), vk::ImageLayout::eGeneral, vk::ImageLayout::eGeneral,
       vk::AccessFlagBits::eMemoryWrite, vk::AccessFlagBits::eTransferRead,
-      vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer,
+      vk::PipelineStageFlagBits::eRayTracingShaderKHR |
+          vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer,
       vk::PipelineStageFlagBits::eTransfer);
 
   {
@@ -996,6 +1076,17 @@ core::Buffer &RTRenderer::getCameraBuffer() {
   return *mCameraBuffer;
 }
 
+std::pair<int, int> RTRenderer::getCameraPrevViewOffsets() const {
+  auto &elements = mCameraBufferLayout.elements;
+  auto view = elements.find("prevViewMatrix");
+  auto inverse = elements.find("prevViewMatrixInverse");
+  if (view == elements.end() || inverse == elements.end()) {
+    return {-1, -1};
+  }
+  return {static_cast<int>(view->second.offset / sizeof(float)),
+          static_cast<int>(inverse->second.offset / sizeof(float))};
+}
+
 void RTRenderer::setExternalCameraUpdatesEnabled(bool enable) {
   if (mExternalCameraUpdates == enable) {
     return;
@@ -1019,6 +1110,14 @@ void RTRenderer::uploadCpuCameraState(scene::Camera &camera) {
         "uploadCpuCameraState failed: renderer resources are not prepared");
   }
   camera.uploadToDevice(*mCameraBuffer, mCameraBufferLayout);
+}
+
+void RTRenderer::uploadCpuCameraProjection(scene::Camera &camera) {
+  if (!mCameraBuffer) {
+    throw std::runtime_error(
+        "uploadCpuCameraProjection failed: renderer resources are not prepared");
+  }
+  camera.uploadProjectionToDevice(*mCameraBuffer, mCameraBufferLayout);
 }
 
 void RTRenderer::uploadCpuSceneLightState() {
@@ -1048,6 +1147,9 @@ void RTRenderer::setExternalTransformUpdatesEnabled(bool enable, bool cudaIntero
 }
 
 RTRenderer::~RTRenderer() {
+  if (mSceneAccessFence && mContext && mContext->isVulkanAvailable()) {
+    auto _ = mContext->getDevice().waitForFences(mSceneAccessFence.get(), VK_TRUE, UINT64_MAX);
+  }
   if (mScene && mSceneAccessFence) {
     mScene->unregisterAccessFence(mSceneAccessFence.get());
   }

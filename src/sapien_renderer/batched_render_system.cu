@@ -96,7 +96,7 @@ __global__ void update_object_transforms_kernel(
 }
 
 __global__ void update_camera_transforms_kernel(CameraData *cameras, float *poses, int pose_stride,
-                                                int count) {
+                                                int count, int seedPrev) {
   int g = blockIdx.x * blockDim.x + threadIdx.x;
   if (g >= count) {
     return;
@@ -114,11 +114,32 @@ __global__ void update_camera_transforms_kernel(CameraData *cameras, float *pose
 
   Pose viewInverse = pose_b2w * pose_c2b;
 
-  // viewInverse: 32-48
-  PoseToMatrix(buffer + 32, viewInverse, Vec3(1.f));
+  float view[16];
+  float viewInverseMatrix[16];
+  PoseToMatrix(view, viewInverse.getInverse(), Vec3(1.f));
+  PoseToMatrix(viewInverseMatrix, viewInverse, Vec3(1.f));
 
-  // view: 0-16
-  PoseToMatrix(buffer, viewInverse.getInverse(), Vec3(1.f));
+  // The shader's MotionVector compares against the transforms of the previous frame, so the
+  // slots it reads must hold the view matrices this kernel is about to replace. Raster camera
+  // buffers have no such slots: their offset is -1 and these copies are skipped. On the first
+  // update after gpu_init() no frame has rendered yet, so the seeding pass writes the matrices
+  // computed here into both: the first frame reports no camera motion, later frames the move.
+  if (camera.prevViewOffset >= 0) {
+    for (int i = 0; i < 16; ++i) {
+      buffer[camera.prevViewOffset + i] = seedPrev ? view[i] : buffer[i];
+    }
+  }
+  if (camera.prevViewInverseOffset >= 0) {
+    for (int i = 0; i < 16; ++i) {
+      buffer[camera.prevViewInverseOffset + i] = seedPrev ? viewInverseMatrix[i] : buffer[32 + i];
+    }
+  }
+
+  // viewInverse: 32-48, view: 0-16
+  for (int i = 0; i < 16; ++i) {
+    buffer[32 + i] = viewInverseMatrix[i];
+    buffer[i] = view[i];
+  }
 }
 
 constexpr int BLOCK_SIZE = 128;
@@ -133,9 +154,10 @@ void update_object_transforms(float **scene_transform_buffers, float **rt_instan
 }
 
 void update_camera_transforms(CameraData *cameras, float *poses, int pose_stride, int count,
-                              CUstream_st *stream) {
+                              int seed_prev, CUstream_st *stream) {
   update_camera_transforms_kernel<<<(count + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE, 0,
-                                    (cudaStream_t)stream>>>(cameras, poses, pose_stride, count);
+                                    (cudaStream_t)stream>>>(cameras, poses, pose_stride, count,
+                                                            seed_prev);
 }
 
 } // namespace sapien_renderer

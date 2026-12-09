@@ -36,21 +36,6 @@ void DeferredPassParser::reflectSPV() {
 }
 
 void DeferredPassParser::validate() const {
-  for (auto &desc : mDescriptorSetDescriptions) {
-    if (desc.type == UniformBindingType::eScene) {
-      // validate constants
-      ASSERT(mSpecializationConstantLayout->elements.contains("NUM_DIRECTIONAL_LIGHTS"),
-             "[frag]NUM_DIRECTIONAL_LIGHTS is a required specialization"
-             "constant when using SceneBuffer");
-      ASSERT(mSpecializationConstantLayout->elements.contains("NUM_POINT_LIGHTS"),
-             "[frag]NUM_POINT_LIGHTS is a required specialization "
-             "constant when using SceneBuffer");
-      ASSERT(mSpecializationConstantLayout->elements.contains("NUM_SPOT_LIGHTS"),
-             "[frag]NUM_SPOT_LIGHTS is a required specialization "
-             "constant when using SceneBuffer");
-    }
-  }
-
   // validate out textures
   for (auto &elem : mTextureOutputLayout->elements) {
     ASSERT(elem.second.name.substr(0, 3) == "out",
@@ -67,8 +52,13 @@ vk::UniqueRenderPass DeferredPassParser::createRenderPass(
   std::vector<vk::AttachmentReference> colorAttachments;
 
   auto elems = mTextureOutputLayout->getElementsSorted();
+  uint32_t attachmentIndex{0};
   for (uint32_t i = 0; i < elems.size(); ++i) {
-    colorAttachments.push_back({i, vk::ImageLayout::eColorAttachmentOptimal});
+    if (colorFormats.at(i) == vk::Format::eUndefined) {
+      colorAttachments.push_back({VK_ATTACHMENT_UNUSED, vk::ImageLayout::eUndefined});
+      continue;
+    }
+    colorAttachments.push_back({attachmentIndex++, vk::ImageLayout::eColorAttachmentOptimal});
     attachmentDescriptions.push_back(vk::AttachmentDescription(
         {}, colorFormats.at(i), sampleCount, vk::AttachmentLoadOp::eDontCare,
         vk::AttachmentStoreOp::eStore, // color attachment load and store op

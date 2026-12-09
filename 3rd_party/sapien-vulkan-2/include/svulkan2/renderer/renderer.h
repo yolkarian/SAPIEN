@@ -10,7 +10,9 @@
 #include "svulkan2/resource/texture.h"
 #include "svulkan2/scene/scene.h"
 #include "svulkan2/shader/shader_pack_instance.h"
+#include <array>
 #include <map>
+#include <memory>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -40,35 +42,23 @@ class Renderer : public RendererBase {
   std::unordered_map<std::string, std::shared_ptr<resource::SVRenderTarget>> mRenderTargets;
   std::unordered_map<std::string, std::shared_ptr<resource::SVRenderTarget>> mMultisampledTargets;
 
-  // shadow targets ================================
+  // shadow targets (scene-owned, shared across cameras) =====
   std::vector<uint32_t> mPointLightShadowSizes{};
   std::vector<uint32_t> mDirectionalLightShadowSizes{};
+  std::vector<uint32_t> mDirectionalLightShadowCascades{};
   std::vector<uint32_t> mSpotLightShadowSizes{};
   std::vector<uint32_t> mTexturedLightShadowSizes{};
 
-  std::vector<std::shared_ptr<resource::SVRenderTarget>> mDirectionalShadowReadTargets;
-  std::vector<std::shared_ptr<resource::SVRenderTarget>> mDirectionalShadowWriteTargets;
-
-  std::vector<std::shared_ptr<resource::SVRenderTarget>> mPointShadowWriteTargets;
-  std::vector<std::shared_ptr<resource::SVRenderTarget>> mPointShadowReadTargets;
-
-  std::vector<std::shared_ptr<resource::SVRenderTarget>> mSpotShadowReadTargets;
-  std::vector<std::shared_ptr<resource::SVRenderTarget>> mSpotShadowWriteTargets;
-
-  std::vector<std::shared_ptr<resource::SVRenderTarget>> mTexturedLightShadowReadTargets;
-  std::vector<std::shared_ptr<resource::SVRenderTarget>> mTexturedLightShadowWriteTargets;
-
+  std::shared_ptr<scene::RasterShadowMaps> mShadowMaps;
   std::vector<vk::UniqueDescriptorSet> mLightSets;
-  std::vector<std::unique_ptr<core::Buffer>> mLightBuffers;
 
   std::unique_ptr<core::Buffer> mShadowBuffer;
-  // ================================================
+  // ========================================================
 
   std::unordered_map<std::string, vk::ImageLayout> mRenderTargetFinalLayouts;
 
   std::vector<vk::UniqueFramebuffer> mFramebuffers;
   std::vector<vk::UniqueFramebuffer> mShadowFramebuffers;
-  std::vector<uint32_t> mShadowSizes;
 
   std::map<std::string, std::vector<std::shared_ptr<resource::SVTexture>>> mCustomTextureArray;
   std::map<std::string, std::shared_ptr<resource::SVTexture>> mCustomTextures;
@@ -81,6 +71,19 @@ class Renderer : public RendererBase {
   bool mRequiresRebuild{true};
 
   std::unique_ptr<core::Buffer> mSceneBuffer;
+
+  // The scene set's lights (common/light_data.glsl), repacked on every upload into host-visible
+  // uniform buffers. Their sizes follow the light counts, which are specialization constants:
+  // a change of count rebuilds the pipelines and reallocates the buffers.
+  scene::LightTable mLights;
+  struct LightBufferBinding {
+    int binding{-1}; // in the scene set; -1 when the pack declares no such buffer
+    std::unique_ptr<core::Buffer> buffer;
+    size_t capacity{}; // in lights
+  };
+  LightBufferBinding mPointLightBuffer;
+  LightBufferBinding mDirectionalLightBuffer;
+  LightBufferBinding mSpotLightBuffer;
 
   std::unique_ptr<core::Buffer> mCameraBufferCpu;
   std::unique_ptr<core::Buffer> mCameraBuffer;
@@ -122,6 +125,31 @@ class Renderer : public RendererBase {
   std::unordered_map<resource::SVTexture const *, int32_t> mTextureIndices;
   // descriptors last written to textures[] slots [0, size); later slots hold the default
   std::vector<vk::DescriptorImageInfo> mBoundTextures;
+  // per-material draw state (opacity bucket 0=invisible/1=transparent/2=opaque, cullMode)
+  // last recorded into command buffers; a change requires re-recording
+  std::vector<std::pair<uint8_t, vk::CullModeFlagBits>> mMaterialDrawStates;
+  /** The material inputs the shadow pass reads: base_color alpha, its texture and UV
+   *  transform, and the alpha mode and cutoff. A change alters the silhouette stored in the
+   *  scene's shared shadow maps even when the scene itself was not updated. The texture is a
+   *  weak reference so a replaced texture is not kept alive just to be compared. */
+  struct ShadowCoverage {
+    float baseColorAlpha{};
+    std::array<float, 4> baseColorTransform{0, 0, 1, 1};
+    std::weak_ptr<resource::SVTexture> baseColorTexture;
+    int32_t alphaMode{};
+    float alphaCutoff{};
+    bool operator==(ShadowCoverage const &other) const {
+      auto const sameTexture = [](std::weak_ptr<resource::SVTexture> const &a,
+                                  std::weak_ptr<resource::SVTexture> const &b) {
+        return !a.owner_before(b) && !b.owner_before(a);
+      };
+      return baseColorAlpha == other.baseColorAlpha &&
+             baseColorTransform == other.baseColorTransform &&
+             sameTexture(baseColorTexture, other.baseColorTexture) &&
+             alphaMode == other.alphaMode && alphaCutoff == other.alphaCutoff;
+    }
+  };
+  std::vector<ShadowCoverage> mShadowCoverage;
   // byte stride of customObjectData[]; 0 when the pack declares no custom data
   uint32_t mCustomDataStride{0};
   uint64_t mLastMaterialVersion{0};
@@ -146,11 +174,14 @@ class Renderer : public RendererBase {
   // before the first pass that samples the result. Its properties are push constants, so a
   // change only re-records.
   std::unique_ptr<PostChain> mPostChain;
-  bool hasPostChain() const { return mPostChain && !mPostChain->empty(); }
+  bool hasPostChain() const {
+    return mPostChain && !mPostChain->empty() &&
+           (!mShaderPackInstance || mShaderPackInstance->needsPostChain());
+  }
   bool isPostProperty(std::string const &name) const {
     return mPostChain && mPostChain->getPropertyType(name) != CustomPropertyType::eNone;
   }
-  void recordPostChain();
+  void recordPostChainInto(vk::CommandBuffer commandBuffer);
 
 #ifdef SVULKAN2_CUDA_INTEROP
   std::map<std::string, std::shared_ptr<core::Buffer>> mTransferBuffers;
@@ -239,7 +270,46 @@ public:
   void setExternalTransformUpdatesEnabled(bool enable) { mExternalTransformUpdates = enable; }
   bool getExternalTransformUpdatesEnabled() const { return mExternalTransformUpdates; }
 
+  /** Restrict allocated render targets and active passes to the transitive dependencies of
+   *  `targets` (empty restores every target of the shader pack). */
+  void setRequestedTargets(std::vector<std::string> const &targets);
+  /** Skip recording per-camera shadow/render command buffers when a group records them into one
+   *  shared command buffer instead. Leaving the group drops a record its members never saw. */
+  void setGroupedSingleSubmit(bool enable) {
+    mGroupedSingleSubmit = enable;
+    if (!enable) {
+      mGroupRecordPending = false;
+    }
+  }
+
+  /** Steady-state grouped frame check: refreshes material buffers in place and runs
+   *  prepareRender() only when scene/pipeline/descriptor state changed. Returns true when any
+   *  recorded group command buffer must be re-recorded. */
+  bool prepareGroupedFrame(scene::Camera &camera);
+  bool hasActiveShadows() const;
+  bool wantsPointShadowPass() const;
+  std::shared_ptr<scene::RasterShadowMaps> getShadowMaps() const { return mShadowMaps; }
+
+  /** Record this scene's shadow passes. They carry no dependencies of their own: record them
+   *  between RecordShadowMapBarrier(..., true) and RecordShadowMapBarrier(..., false) over the
+   *  maps of every scene in the batch. */
+  void recordShadowsInto(vk::CommandBuffer commandBuffer);
+  /** Transition the shadow maps of `maps` around one batch of shadow passes. Before the batch
+   *  (`toWrite`) they go to DEPTH_STENCIL_ATTACHMENT_OPTIMAL once earlier fragment-shader reads
+   *  are done, their contents discarded (every layer's first pass clears it); after it, back to
+   *  SHADER_READ_ONLY_OPTIMAL for the lighting passes. One barrier covers every map of the batch,
+   *  so the shadow passes in between overlap instead of each waiting for the previous one. */
+  static void RecordShadowMapBarrier(vk::CommandBuffer commandBuffer,
+                                     std::vector<scene::RasterShadowMaps const *> const &maps,
+                                     bool toWrite);
+  void recordRenderPassesInto(vk::CommandBuffer commandBuffer);
+
   void forceUploadCameraBuffer(scene::Camera &camera);
+
+  /** Refresh the CPU-owned instance and per-object custom-data buffers of an already prepared
+   *  grouped renderer. The caller must ensure the previous frame has finished; object transforms
+   *  and camera buffers are deliberately untouched. */
+  void uploadGroupedInstanceData() { uploadInstances(); }
 
   Renderer(Renderer const &other) = delete;
   Renderer &operator=(Renderer const &other) = delete;
@@ -261,6 +331,10 @@ private:
   void prepareGPUScene();
   // Grow the instance buffer to instanceCount instances and customObjectData[] to objectCount.
   void ensureGPUBuffers(uint32_t instanceCount, uint32_t objectCount);
+  // Pack the scene's lights into mLights; textured light i samples texture slot i.
+  void packLights();
+  // Pack the lights and allocate and bind light buffers that hold them (in prepareSceneBuffer).
+  void allocateLightBuffers();
   // Rebuild materials[] and textures[] from the scene; true when it rebound a descriptor.
   bool refreshMaterialsAndTextures();
   // Write the instances and the per-object custom data from the CPU objects.
@@ -292,8 +366,20 @@ private:
 
   void recordShadows();
   void recordRenderPasses();
+  bool shouldRenderShadows(bool &wantsPointShadow) const;
+  // A member camera's own take_picture() submits without any group wait; wait once for it before
+  // the reallocation and rewrites that reuse what it reads.
+  void drainPerCameraSubmission();
 
   bool mExternalTransformUpdates{false};
+  bool mGroupedSingleSubmit{false};
+  // A grouped member's prepareRender() may run outside the group (camera.take_picture() calls
+  // render() -> prepareRender()), which clears the dirty flags the group reads. The group
+  // consumes this latch to learn that its recorded command buffer went stale.
+  bool mGroupRecordPending{false};
+  // Set by render() when it submits as a group member; drained before the next per-camera
+  // re-record, which no group wait covers.
+  bool mPerCameraSubmissionInFlight{false};
 
   // load and uplaod required resources
   void prepareRender(scene::Camera &camera);

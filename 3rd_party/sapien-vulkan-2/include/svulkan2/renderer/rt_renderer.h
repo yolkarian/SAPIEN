@@ -9,6 +9,7 @@
 #include "svulkan2/shader/glsl_compiler.h"
 #include "svulkan2/renderer/post_chain.h"
 #include "svulkan2/renderer/rt_integrator_tables.h"
+#include <utility>
 #include <variant>
 
 namespace svulkan2 {
@@ -90,9 +91,15 @@ public:
   std::vector<std::string> getRenderTargetNames() const override;
 
   core::Buffer &getCameraBuffer();
+  /** float offsets in the camera buffer of prevViewMatrix and prevViewMatrixInverse, or
+   *  {-1, -1} when the pack's camera layout has none (a GPU pose writer must then leave the
+   *  buffer's prev slots alone) */
+  std::pair<int, int> getCameraPrevViewOffsets() const;
   void prepareResources(scene::Camera &camera) override;
   void uploadCpuFrameState(scene::Camera &camera) override;
   void uploadCpuCameraState(scene::Camera &camera) override;
+  /** Upload only projection matrices and viewport size, keeping GPU-driven view/prevView intact. */
+  void uploadCpuCameraProjection(scene::Camera &camera);
   void uploadCpuSceneLightState() override;
   void setExternalCameraUpdatesEnabled(bool enable);
   bool getExternalCameraUpdatesEnabled() const { return mExternalCameraUpdates; }
@@ -159,16 +166,19 @@ private:
 
   void updatePushConstant();
 
+  /** mShaderDefines plus the SAPIEN_NO_* define of every light kind and material feature the
+   *  scene lacks: compiling those out leaves the image unchanged and speeds up tracing */
+  ShaderDefines sceneShaderDefines();
+
   void prepareRender(scene::Camera &camera);
 
   std::shared_ptr<core::Context> mContext;
   std::string mShaderDir;
   ShaderDefines mShaderDefines;
+  ShaderDefines mPipelineDefines; // the defines of mShaderPackInstance
   std::shared_ptr<shader::RayTracingShaderPack> mShaderPack;
   std::shared_ptr<shader::RayTracingShaderPackInstance> mShaderPackInstance;
 
-  StructDataLayout mMaterialBufferLayout;
-  StructDataLayout mTextureIndexBufferLayout;
   StructDataLayout mGeometryInstanceBufferLayout;
   StructDataLayout mCameraBufferLayout;
   StructDataLayout mObjectBufferLayout;
@@ -178,6 +188,8 @@ private:
 
   std::shared_ptr<scene::Scene> mScene;
   uint64_t mSceneVersion{0l}; // check for rebuild
+  uint64_t mRTTablesVersion{};      // the scene's ray tracing tables the descriptors name
+  scene::Scene::RTMaterialVersions mMaterialVersions; // the scene's materials[] last rendered
 
   uint64_t mSceneRenderVersion{0l}; // check for updating matrices
   int mFrameCount = 0;

@@ -1,6 +1,7 @@
 #include "svulkan2/shader/shader_pack.h"
 #include "../common/logger.h"
 #include "svulkan2/common/fs.h"
+#include "svulkan2/scene/light.h"
 #include "svulkan2/shader/deferred.h"
 #include "svulkan2/shader/gbuffer.h"
 #include "svulkan2/shader/primitive.h"
@@ -28,7 +29,10 @@ ShaderPack::ShaderPack(std::string const &dirname, ShaderDefines const &defines)
     mShadowPass = std::make_shared<ShadowPassParser>();
     mShadowPass->setDefines(defines);
     mShadowPass->setName("Shadow");
-    futures.push_back(mShadowPass->loadGLSLFilesAsync((path / "shadow.vert").string(), ""));
+    auto vsFile = path / "shadow.vert";
+    auto fsFile = path / "shadow.frag";
+    futures.push_back(mShadowPass->loadGLSLFilesAsync(
+        vsFile.string(), check_file(fsFile) ? fsFile.string() : ""));
   }
 
   // point shadow pass
@@ -86,6 +90,7 @@ ShaderPack::ShaderPack(std::string const &dirname, ShaderDefines const &defines)
       auto aoPass = std::make_shared<DeferredPassParser>();
       aoPass->setDefines(defines);
       aoPass->setName("AO");
+      aoPass->setResolutionScale(0.5f);
       mNonShadowPasses.push_back(aoPass);
       aoPass->setIndex(mNonShadowPasses.size() - 1);
       futures.push_back(aoPass->loadGLSLFilesAsync(vsFile, fsFile));
@@ -181,32 +186,14 @@ ShaderPack::ShaderPack(std::string const &dirname, ShaderDefines const &defines)
   // GLSL compiler ends
 
   mShaderInputLayouts = generateShaderLayouts();
-  updateMaxLightCount();
+  validateShadowArrays();
 }
 
-void ShaderPack::updateMaxLightCount() {
+// The lights are runtime-sized storage buffers; only the shadow-map arrays have sizes, which
+// the ShadowBuffer and the shadow samplers must agree on.
+void ShaderPack::validateShadowArrays() {
   {
     auto set = mShaderInputLayouts->sceneSetDescription;
-
-    {
-      // process scene buffer
-      if (mShaderInputLayouts->sceneBufferLayout->elements.contains("pointLights")) {
-        mMaxPointLightCount =
-            mShaderInputLayouts->sceneBufferLayout->elements.at("pointLights").array.at(0);
-      }
-      if (mShaderInputLayouts->sceneBufferLayout->elements.contains("directionalLights")) {
-        mMaxDirectionalLightCount =
-            mShaderInputLayouts->sceneBufferLayout->elements.at("directionalLights").array.at(0);
-      }
-      if (mShaderInputLayouts->sceneBufferLayout->elements.contains("spotLights")) {
-        mMaxSpotLightCount =
-            mShaderInputLayouts->sceneBufferLayout->elements.at("spotLights").array.at(0);
-      }
-      if (mShaderInputLayouts->sceneBufferLayout->elements.contains("texturedLights")) {
-        mMaxTexturedLightCount =
-            mShaderInputLayouts->sceneBufferLayout->elements.at("texturedLights").array.at(0);
-      }
-    }
 
     {
       // process shadow buffer
@@ -224,8 +211,15 @@ void ShaderPack::updateMaxLightCount() {
           mMaxPointShadowCount = shadowBuffer->elements.at("pointLightBuffers").array.at(0) / 6;
         }
         if (shadowBuffer->elements.contains("directionalLightBuffers")) {
-          mMaxDirectionalShadowCount =
+          uint32_t directionalBuffers =
               shadowBuffer->elements.at("directionalLightBuffers").array.at(0);
+          if (directionalBuffers % scene::DirectionalLight::kMaxShadowCascadeCount != 0) {
+            throw std::runtime_error(
+                "ShadowBuffer directionalLightBuffers count must be a multiple of " +
+                std::to_string(scene::DirectionalLight::kMaxShadowCascadeCount));
+          }
+          mMaxDirectionalShadowCount =
+              directionalBuffers / scene::DirectionalLight::kMaxShadowCascadeCount;
         }
         if (shadowBuffer->elements.contains("spotLightBuffers")) {
           mMaxSpotShadowCount = shadowBuffer->elements.at("spotLightBuffers").array.at(0);
@@ -233,23 +227,6 @@ void ShaderPack::updateMaxLightCount() {
         if (shadowBuffer->elements.contains("texturedLightBuffers")) {
           mMaxTexturedShadowCount = shadowBuffer->elements.at("texturedLightBuffers").array.at(0);
         }
-      }
-
-      if (mMaxPointShadowCount > mMaxPointLightCount) {
-        throw std::runtime_error(
-            "ShadowBuffer pointLightBuffers size must not exceed SceneBuffer pointLights");
-      }
-      if (mMaxDirectionalShadowCount > mMaxDirectionalLightCount) {
-        throw std::runtime_error("ShadowBuffer directionalLightBuffers size must not exceed "
-                                 "SceneBuffer directionalLights");
-      }
-      if (mMaxSpotShadowCount > mMaxSpotLightCount) {
-        throw std::runtime_error(
-            "ShadowBuffer spotLightBuffers size must not exceed SceneBuffer spotLights");
-      }
-      if (mMaxTexturedShadowCount > mMaxTexturedLightCount) {
-        throw std::runtime_error(
-            "ShadowBuffer texturedLightBuffers size must not exceed SceneBuffer texturedLights");
       }
     }
 
@@ -299,8 +276,10 @@ void ShaderPack::updateMaxLightCount() {
       }
 
       if (maxDirectionalTexCount != mMaxDirectionalShadowCount) {
-        throw std::runtime_error("samplerDirectionalLightDepths and ShadowBuffer "
-                                 "directionalLightBuffers should have the same size");
+        throw std::runtime_error(
+            "samplerDirectionalLightDepths and ShadowBuffer directionalLightBuffers "
+            "should have matching sizes (N vs " +
+            std::to_string(scene::DirectionalLight::kMaxShadowCascadeCount) + "N)");
       }
 
       if (maxSpotTexCount != mMaxSpotShadowCount) {

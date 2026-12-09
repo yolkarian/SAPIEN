@@ -75,21 +75,7 @@ public:
   }
   inline std::vector<HitGroupParser> const &getHitGroupParsers() const { return mHitGroupParsers; }
 
-  // inline std::vector<std::unique_ptr<RayTracingStageParser>> const &getAnyHitStageParsers()
-  // const {
-  //   return mAnyHitStageParsers;
-  // }
-  // inline std::vector<std::unique_ptr<RayTracingStageParser>> const &
-  // getClosestHitStageParsers() const {
-  //   return mClosestHitStageParsers;
-  // }
-  // inline std::vector<std::unique_ptr<RayTracingStageParser>> const &
-  // getIntersectStageParsers() const {
-  //   return mIntersectStageParsers;
-  // }
-  StructDataLayout const &getMaterialBufferLayout() const;
   StructDataLayout const &getObjectBufferLayout() const;
-  StructDataLayout const &getTextureIndexBufferLayout() const;
   StructDataLayout const &getGeometryInstanceBufferLayout() const;
   StructDataLayout const &getCameraBufferLayout() const;
   DescriptorSetDescription const &getOutputDescription() const;
@@ -109,7 +95,6 @@ struct RayTracingShaderPackInstanceDesc {
   std::string shaderDir{};
   ShaderDefines defines{};
   uint32_t maxMeshes{};
-  uint32_t maxMaterials{};
   uint32_t maxTextures{};
   uint32_t maxPointSets{};
 };
@@ -144,12 +129,6 @@ private:
 
   std::shared_ptr<core::Context> mContext;
   RayTracingShaderPackInstanceDesc mDesc;
-
-  // vk::UniqueShaderModule mRgenModule;
-  // std::vector<vk::UniqueShaderModule> mMissModules;
-  // std::vector<vk::UniqueShaderModule> mRcHitModules;
-  // std::vector<vk::UniqueShaderModule> mRaHitModules;
-  // std::vector<vk::UniqueShaderModule> mIntersectModules;
 
   vk::UniqueDescriptorSetLayout mSceneSetLayout;
   vk::UniqueDescriptorSetLayout mCameraSetLayout;

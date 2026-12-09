@@ -1,6 +1,8 @@
 #ifndef SAPIEN_RT_INTEGRATOR_COMMON_GLSL
 #define SAPIEN_RT_INTEGRATOR_COMMON_GLSL
 
+#include "../common/openpbr.glsl"
+
 #define SAPIEN_PI 3.141592653589793
 
 // One triangle of an emissive mesh, in the object space of its TLAS instance. std430: 64 B.
@@ -8,7 +10,7 @@ struct EmissiveTriangle {
   vec4 v0;        // xyz = vertex 0, w = probability of selecting this triangle
   vec4 e1;        // xyz = vertex 1 - vertex 0, w = TLAS instance (bit pattern of an int)
   vec4 e2;        // xyz = vertex 2 - vertex 0
-  vec4 emission;  // rgb = emitted radiance (both sides)
+  vec4 emission;  // rgb = emitted radiance, w > 0.5 when double-sided
 };
 
 // One row of the TLAS instance buffer (VkAccelerationStructureInstanceKHR): the 3x4 row-major
@@ -29,28 +31,53 @@ vec3 instanceVector(TlasInstance m, vec3 v) {
   return vec3(dot(m.row0.xyz, v), dot(m.row1.xyz, v), dot(m.row2.xyz, v));
 }
 
-// Everything the integrator needs about the current surface vertex.
+// Everything the integrator needs about the current surface vertex. The local frame (T, B, N)
+// is the OpenPBR shading frame: x along the anisotropy tangent, z the shading normal.
 struct Surface {
   vec3 pos;
   vec3 N;   // shading normal
   vec3 Ng;  // geometric normal, on the same side as N
-  vec3 V;
-  vec3 baseColor;
-  vec3 diffuseColor;
-  vec3 specularColor;
-  float roughness;
-  float transmissionWeight;
-  float eta;
-  float diffuseProb;
-  float specularProb;
-  float transmissionProb;
+  vec3 T;
+  vec3 B;
+  vec3 wo;  // view direction in the local frame
+  OpenPBR m;
+  OpenPBRLobes lobes;
 };
 
-// Power heuristic (beta = 2) of two solid-angle pdfs.
+vec3 surfaceLocal(Surface s, vec3 d) { return vec3(dot(d, s.T), dot(d, s.B), dot(d, s.N)); }
+
+vec3 surfaceWorld(Surface s, vec3 d) { return d.x * s.T + d.y * s.B + d.z * s.N; }
+
+// The surface at `pos` with shading frame (T, B, N), seen from world direction V.
+Surface makeSurface(vec3 pos, vec3 T, vec3 B, vec3 N, vec3 Ng, vec3 V, OpenPBR m) {
+  Surface s;
+  s.pos = pos;
+  s.N = N;
+  s.Ng = Ng;
+  s.T = T;
+  s.B = B;
+  vec3 wo = surfaceLocal(s, V);
+  s.wo = normalize(vec3(wo.xy, max(wo.z, 1e-4))); // a normal map can tilt N away from V
+  s.m = m;
+  s.lobes = openpbrLobes(m, s.wo);
+  return s;
+}
+
+// Power heuristic (beta = 2) of two solid-angle pdfs, scaled to avoid float32 overflow/underflow.
 float misPowerHeuristic(float a, float b) {
-  float a2 = a * a;
-  float b2 = b * b;
-  return a2 / max(a2 + b2, 1e-20);
+  if (a <= 0.0) {
+    return 0.0;
+  }
+  if (b <= 0.0) {
+    return 1.0;
+  }
+  if (a >= b) {
+    float r = b / a;
+    return 1.0 / (1.0 + r * r);
+  }
+  float r = a / b;
+  float r2 = r * r;
+  return r2 / (1.0 + r2);
 }
 
 // MIS weight of light that a path ray found with BSDF pdf `bsdfPdf`, `pdfLight` being its
