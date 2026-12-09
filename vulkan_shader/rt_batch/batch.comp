@@ -647,10 +647,10 @@ vec3 surfaceAmbientAlbedo(Surface surface, vec3 wo) {
   OpenPBR m = surface.material;
   vec3 diffuse = m.base * ((1.0 - m.metallic) * (1.0 - m.transmission));
 #if defined(SHADING_PBR)
-  float fd = openpbrFresnel(wo.z, m.baseEta);
-  vec3 base = diffuse * (1.0 - fd) +
+  float albedo = openpbrDielectricAlbedo(wo.z, m.alpha, m.baseEta);
+  vec3 base = diffuse * (1.0 - albedo) +
               m.metallic * openpbrMetalFresnel(wo.z, m.base, m.specularColor, m.specularWeight) +
-              (1.0 - m.metallic) * fd * m.specularColor;
+              (1.0 - m.metallic) * albedo * m.specularColor;
   float fuzz = m.fuzzWeight * openpbrFuzzAlbedo(wo.z, m.fuzzRoughness);
   return fuzz * m.fuzzColor + (1.0 - fuzz) * m.coatWeight * openpbrFresnel(wo.z, m.coatEta) +
          openpbrUnderLayers(m, wo.z, wo.z) * base;

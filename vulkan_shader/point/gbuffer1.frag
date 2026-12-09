@@ -22,21 +22,7 @@ layout (constant_id = 6) const int NUM_SPOT_LIGHTS = 0;
 #undef SET_NUM
 
 #include "../common/raster_lighting.glsl"
-
-vec3 diffuseIBL(vec3 albedo, vec3 N) {
-  N = N.xzy;
-  vec3 color = textureLod(samplerEnvironment, N, 5).rgb;
-  return color * albedo;
-}
-
-vec3 specularIBL(vec3 fresnel, float roughness, vec3 N, vec3 V) {
-  float dotNV = max(dot(N, V), 0);
-  vec3 R = 2 * dot(N, V) * N - V;
-  R = R.xzy;
-  vec3 color = textureLod(samplerEnvironment, R, roughness * 5).rgb;
-  vec2 envBRDF = texture(samplerBRDFLUT, vec2(roughness, dotNV)).xy;
-  return color * (fresnel * envBRDF.x + envBRDF.y);
-}
+#include "./ibl.glsl"
 
 layout(location = 0) in vec4 inPosition;
 layout(location = 1) in vec2 inUV;

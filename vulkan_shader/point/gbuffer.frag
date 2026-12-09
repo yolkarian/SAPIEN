@@ -32,10 +32,6 @@ void main() {
 
   outPosition = inPosition;
 
-  vec4 p1 = cameraBuffer.projectionMatrix * inPosition;
-  p1 /= p1.w;
-  vec2 p1s = p1.xy / p1.z;
-
   // emission colour times strength, like every other pack
   outEmission = vec4(material.emissionColor, material.emissionStrength);
   if (material.emissionTexture >= 0) {

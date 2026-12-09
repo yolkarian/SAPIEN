@@ -275,6 +275,11 @@ passes. The default pack currently contains files such as:
   targets;
 - `point.*` and `line.*` for point and line rendering.
 
+`vr_default` and `point` reuse `default`'s sources: most of their files are one-line
+`#include "../default/..."` entries, and the shader bodies they share live in
+`default/*.glsl`. Includes resolve relative to the including file, so a pack copied
+from one of them needs those `default` files too.
+
 Render targets are named by the GLSL output name without the `out` prefix. For
 example, `outColor` is read as `camera.get_picture("Color")`. Use
 `camera.get_picture_names()` to inspect targets available from the current
