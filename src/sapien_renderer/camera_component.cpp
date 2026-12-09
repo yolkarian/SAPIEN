@@ -566,13 +566,6 @@ Mat3 SapienRenderCameraComponent::getIntrinsicMatrix() const {
   mat(1, 2) = getPrincipalPointY();
   mat(0, 1) = getSkew();
   return mat;
-
-  // TODO: support ortho, check if the following is right
-  // Mat3 mat = Mat3::Identity();
-  // mat(0, 0) = getWidth() / (getOrthoRight() - getOrthoLeft());
-  // mat(1, 1) = getHeight() / (getOrthoTop() - getOrthoBottom());
-  // mat(0, 2) = getOrthoLeft() / (getOrthoLeft() - getOrthoRight());
-  // mat(1, 2) = getOrthoTop() / (getOrthoTop() - getOrthoBottom());
 }
 Mat34 SapienRenderCameraComponent::getExtrinsicMatrix() const {
   Mat34 ros2cv;
