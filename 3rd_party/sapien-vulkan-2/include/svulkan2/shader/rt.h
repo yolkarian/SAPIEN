@@ -75,18 +75,6 @@ public:
   }
   inline std::vector<HitGroupParser> const &getHitGroupParsers() const { return mHitGroupParsers; }
 
-  // inline std::vector<std::unique_ptr<RayTracingStageParser>> const &getAnyHitStageParsers()
-  // const {
-  //   return mAnyHitStageParsers;
-  // }
-  // inline std::vector<std::unique_ptr<RayTracingStageParser>> const &
-  // getClosestHitStageParsers() const {
-  //   return mClosestHitStageParsers;
-  // }
-  // inline std::vector<std::unique_ptr<RayTracingStageParser>> const &
-  // getIntersectStageParsers() const {
-  //   return mIntersectStageParsers;
-  // }
   StructDataLayout const &getObjectBufferLayout() const;
   StructDataLayout const &getGeometryInstanceBufferLayout() const;
   StructDataLayout const &getCameraBufferLayout() const;
@@ -141,12 +129,6 @@ private:
 
   std::shared_ptr<core::Context> mContext;
   RayTracingShaderPackInstanceDesc mDesc;
-
-  // vk::UniqueShaderModule mRgenModule;
-  // std::vector<vk::UniqueShaderModule> mMissModules;
-  // std::vector<vk::UniqueShaderModule> mRcHitModules;
-  // std::vector<vk::UniqueShaderModule> mRaHitModules;
-  // std::vector<vk::UniqueShaderModule> mIntersectModules;
 
   vk::UniqueDescriptorSetLayout mSceneSetLayout;
   vk::UniqueDescriptorSetLayout mCameraSetLayout;

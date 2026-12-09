@@ -148,10 +148,6 @@ vk::UniqueRenderPass GbufferPassParser::createRenderPass(
 
   return device.createRenderPassUnique(
       vk::RenderPassCreateInfo({}, attachmentDescriptions, subpassDescription, deps));
-
-  // return device.createRenderPassUnique(vk::RenderPassCreateInfo(
-  //     {}, attachmentDescriptions.size(), attachmentDescriptions.data(), 1,
-  //     &subpassDescription, 2, deps.data()));
 }
 
 vk::UniquePipeline GbufferPassParser::createPipeline(
