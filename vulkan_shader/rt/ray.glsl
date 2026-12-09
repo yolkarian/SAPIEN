@@ -1,19 +1,21 @@
 // The payload of path rays (camera and BSDF continuation). Shadow rays are ray queries traced
-// from the closest-hit shaders (common/rt_shadow.glsl) and carry no payload.
+// from the closest-hit shaders (common/rt_shadow.glsl) and carry no payload. The payload goes
+// through the ray tracing stack on every bounce, so it carries only what the ray generation
+// shader needs: the shader that finds a camera sample's visible surface writes the geometric
+// AOVs itself (outputs.glsl).
 struct Ray {
   vec3 origin;
   vec3 direction;
-  vec3 albedo;
-  vec3 normal;
   vec3 emission;           // self-emission or environment radiance found at this vertex
   vec3 directDiffuse;      // direct lighting at this vertex through the base diffuse lobe
   vec3 directSpecular;     // direct lighting at this vertex through specular, coat and fuzz lobes
   float alpha;
   vec3 attenuation;        // BSDF weight (f cos / pdf) carried into the next segment
   vec3 diffuseAttenuation; // diffuse lobe's share of attenuation
-  vec3 prevWorldPos;       // hit point's world position in the previous frame
-  uvec4 segmentation;
-  uint depth;
+  // 1 when this is the first sample's ray toward its visible surface: the closest-hit or miss
+  // shader that ends there writes the geometric AOVs (a pass-through of an uncovered surface
+  // leaves that to the next one)
+  uint recordAovs;
   uint seed;
 
   // multiple importance sampling of the next vertex: the solid-angle pdf of the BSDF

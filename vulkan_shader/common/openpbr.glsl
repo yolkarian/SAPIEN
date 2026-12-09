@@ -739,22 +739,49 @@ OpenPBRSample openpbrSample(OpenPBR m, vec3 wo, vec3 u) {
 
 // `base`, `metallic`, `roughness` and `transmission` have the material's textures applied;
 // `interior`: wo is inside the body of a translucent, not thin-walled material
+//
+// The ray tracing renderer defines SAPIEN_NO_COAT, SAPIEN_NO_FUZZ, SAPIEN_NO_TRANSMISSION and
+// SAPIEN_NO_ANISOTROPY when no material of the scene uses that feature: the parameter then takes
+// the value every material has, which leaves the result unchanged and lets the compiler drop
+// the lobe. The smaller shaders run much faster.
 OpenPBR openpbrSurface(Material mat, vec3 base, float metallic, float roughness,
                        float transmission, bool interior) {
+#ifdef SAPIEN_NO_COAT
+  float coatWeight = 0.0;
+#else
+  float coatWeight = clamp(mat.coatWeight, 0.0, 1.0);
+#endif
+#ifdef SAPIEN_NO_FUZZ
+  float fuzzWeight = 0.0;
+#else
+  float fuzzWeight = clamp(mat.fuzzWeight, 0.0, 1.0);
+#endif
+#ifdef SAPIEN_NO_TRANSMISSION
+  // thin walls only change how light passes through
+  transmission = 0.0;
+  bool thinWalled = false;
+#else
+  bool thinWalled = mat.thinWalled != 0;
+#endif
+#ifdef SAPIEN_NO_ANISOTROPY
+  float anisotropy = 0.0;
+#else
+  float anisotropy = clamp(mat.specularAnisotropy, 0.0, 1.0);
+#endif
   OpenPBR m;
   m.base = clamp(mat.baseWeight * base, 0.0, 1.0);
   m.metallic = clamp(metallic, 0.0, 1.0);
   m.specularColor = clamp(mat.specularColor, 0.0, 1.0);
   m.specularWeight = max(mat.specularWeight, 0.0);
-  m.thinWalled = mat.thinWalled != 0;
+  m.thinWalled = thinWalled;
   m.transmission = clamp(transmission, 0.0, 1.0);
   m.interior = interior && !m.thinWalled && m.transmission > 0.0;
-  m.coatWeight = m.interior ? 0.0 : clamp(mat.coatWeight, 0.0, 1.0);
+  m.coatWeight = m.interior ? 0.0 : coatWeight;
   m.coatColor = clamp(mat.coatColor, 0.0, 1.0);
   m.coatEta = max(mat.coatIor, 1.0);
   float coatRoughness = clamp(mat.coatRoughness, 0.0, 1.0);
   m.coatAlpha = max(coatRoughness * coatRoughness, OPENPBR_MIN_ALPHA);
-  m.fuzzWeight = m.interior ? 0.0 : clamp(mat.fuzzWeight, 0.0, 1.0);
+  m.fuzzWeight = m.interior ? 0.0 : fuzzWeight;
   m.fuzzColor = clamp(mat.fuzzColor, 0.0, 1.0);
   m.fuzzRoughness = clamp(mat.fuzzRoughness, 0.0, 1.0);
 
@@ -762,7 +789,7 @@ OpenPBR openpbrSurface(Material mat, vec3 base, float metallic, float roughness,
   float r = clamp(roughness, 0.0, 1.0);
   float c4 = coatRoughness * coatRoughness * coatRoughness * coatRoughness;
   r = mix(r, pow(min(1.0, r * r * r * r + 2.0 * c4), 0.25), m.coatWeight);
-  m.alpha = openpbrAlpha(r, clamp(mat.specularAnisotropy, 0.0, 1.0));
+  m.alpha = openpbrAlpha(r, anisotropy);
 
   // The base's IOR ratio against the medium above it: against the coat where the coat covers the
   // base (OpenPBR's specular_ior_ratio). A coat denser than the base would make the base's
@@ -779,8 +806,8 @@ OpenPBR openpbrSurface(Material mat, vec3 base, float metallic, float roughness,
   // inside a body the coat and fuzz belong to the far surface, where the light leaves
   m.exitCoatColor = m.coatColor;
   m.exitCoatEta = m.coatEta;
-  m.exitCoatWeight = clamp(mat.coatWeight, 0.0, 1.0);
-  m.exitFuzzWeight = clamp(mat.fuzzWeight, 0.0, 1.0);
+  m.exitCoatWeight = coatWeight;
+  m.exitFuzzWeight = fuzzWeight;
   m.exitFuzzRoughness = m.fuzzRoughness;
   if (m.interior) {
     m.baseEta = m.eta; // the bare interface seen from inside the body

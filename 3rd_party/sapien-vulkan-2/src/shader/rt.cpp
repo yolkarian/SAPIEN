@@ -754,6 +754,12 @@ createSceneDescriptorSetLayout(vk::Device device, DescriptorSetDescription const
   return device.createDescriptorSetLayoutUnique(vk::DescriptorSetLayoutCreateInfo({}, bindings));
 }
 
+// the stages that write a camera's outputs: the ray generation shader, and the closest-hit and
+// miss shaders that find the surface a camera sample sees (its geometric AOVs)
+static constexpr vk::ShaderStageFlags kCameraOutputStages = vk::ShaderStageFlagBits::eRaygenKHR |
+                                                            vk::ShaderStageFlagBits::eClosestHitKHR |
+                                                            vk::ShaderStageFlagBits::eMissKHR;
+
 static vk::UniqueDescriptorSetLayout
 createCameraDescriptorSetLayout(vk::Device device, DescriptorSetDescription const &description) {
   if (description.bindings.size() > 1) {
@@ -763,7 +769,7 @@ createCameraDescriptorSetLayout(vk::Device device, DescriptorSetDescription cons
     throw std::runtime_error("CameraBuffer must be uniform buffer");
   }
   vk::DescriptorSetLayoutBinding binding(0, vk::DescriptorType::eUniformBuffer, 1,
-                                         vk::ShaderStageFlagBits::eRaygenKHR);
+                                         kCameraOutputStages);
   return device.createDescriptorSetLayoutUnique(vk::DescriptorSetLayoutCreateInfo({}, binding));
 }
 
@@ -774,8 +780,7 @@ createOutputDescriptorSetLayout(vk::Device device, DescriptorSetDescription cons
     if (binding.type != vk::DescriptorType::eStorageImage) {
       throw std::runtime_error("Only storage images are allowed in the output descriptor set");
     }
-    bindings.push_back(
-        {bid, vk::DescriptorType::eStorageImage, 1, vk::ShaderStageFlagBits::eRaygenKHR});
+    bindings.push_back({bid, vk::DescriptorType::eStorageImage, 1, kCameraOutputStages});
   }
   return device.createDescriptorSetLayoutUnique(vk::DescriptorSetLayoutCreateInfo({}, bindings));
 }
