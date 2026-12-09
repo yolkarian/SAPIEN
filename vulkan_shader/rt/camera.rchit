@@ -14,6 +14,8 @@ hitAttributeEXT vec3 attribs;
 
 layout(location = 0) rayPayloadInEXT Ray ray;
 
+#include "outputs.glsl"
+
 #define SET_NUM 1
 #include "./scene_set.glsl"
 #undef SET_NUM
@@ -34,7 +36,7 @@ void unpackVertex(uint index, uint geometryIndex, out vec3 position, out vec3 no
 // front side of those, and the table's emission.w marks them).
 float hitEmissiveLightPdf(int instanceId, vec3 w0, vec3 w1, vec3 w2, vec3 worldPosition,
                           bool isInside) {
-  if (emissiveCount <= 0 || emissiveBase.b[instanceId] < 0) {
+  if (RT_EMISSIVE_COUNT <= 0 || emissiveBase.b[instanceId] < 0) {
     return 0.0;
   }
   vec3 cr = cross(w1 - w0, w2 - w0);
@@ -132,12 +134,8 @@ void main() {
       materialCoverage(mat, texelAlpha) * (1.0 - clamp(obj.transparency, 0.0, 1.0));
   if (rnd(ray.seed) >= coverage) {
     ray.origin = worldPosition;
-    ray.prevWorldPos = prevWorldPos;
     ray.attenuation = absorbed;
     ray.diffuseAttenuation = vec3(0.0);
-    ray.normal = worldShadingNormal;
-    ray.albedo = base.rgb;
-    ray.segmentation = obj.segmentation;
     ray.emission = vec3(0.0);
     ray.directDiffuse = vec3(0.0);
     ray.directSpecular = vec3(0.0);
@@ -184,9 +182,9 @@ void main() {
   sampleBsdf(s);
   ray.attenuation *= absorbed;
   ray.diffuseAttenuation *= absorbed;
-  ray.prevWorldPos = prevWorldPos;
-  ray.normal = worldShadingNormal;
-  ray.albedo = base.rgb;
-  ray.segmentation = obj.segmentation;
+  if (ray.recordAovs != 0) {
+    writeGeometricAovs(true, worldPosition, vec3(0.0), worldShadingNormal, base.rgb,
+                       obj.segmentation, prevWorldPos);
+  }
   ray.scattered = 1;
 }

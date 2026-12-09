@@ -231,6 +231,17 @@ public:
    *  the tables are not built or a material now samples a texture outside textures[]: the
    *  caller must call buildRTResources again. */
   std::optional<RTMaterialVersions> uploadRTMaterials();
+  /** OpenPBR features some entry of materials[] uses; the ray tracing renderer compiles the
+   *  others out of its shaders (SAPIEN_NO_* in common/openpbr.glsl and rt/shading.glsl) */
+  struct RTMaterialFeatures {
+    bool coat{};
+    bool fuzz{};
+    bool transmission{}; // a transmission weight or texture
+    bool anisotropy{};
+    bool emission{};
+    bool operator==(RTMaterialFeatures const &) const = default;
+  };
+  RTMaterialFeatures getRTMaterialFeatures();
   /** bumped whenever buildRTResources replaces the ray tracing tables; a renderer whose
    *  descriptors still name older tables must rebind */
   uint64_t getRTTablesVersion();
@@ -397,6 +408,7 @@ protected:
   std::vector<GpuMaterial> mRTMaterialRecords; // the content of mRTMaterialBuffer
   uint64_t mRTMaterialVersion{};               // SVMetallicMaterial global version packed
   RTMaterialVersions mRTMaterialVersions;      // bumped when mRTMaterialRecords changes
+  RTMaterialFeatures mRTMaterialFeatures;      // of mRTMaterialRecords
   uint64_t mRTTablesVersion{};                 // bumped by createRTStorageBuffers
   LightTable mRTLights;
   // textures index mTextures through mRTTextureSlots. The keys own the textures: mTextures holds

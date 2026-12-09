@@ -166,11 +166,16 @@ private:
 
   void updatePushConstant();
 
+  /** mShaderDefines plus the SAPIEN_NO_* define of every light kind and material feature the
+   *  scene lacks: compiling those out leaves the image unchanged and speeds up tracing */
+  ShaderDefines sceneShaderDefines();
+
   void prepareRender(scene::Camera &camera);
 
   std::shared_ptr<core::Context> mContext;
   std::string mShaderDir;
   ShaderDefines mShaderDefines;
+  ShaderDefines mPipelineDefines; // the defines of mShaderPackInstance
   std::shared_ptr<shader::RayTracingShaderPack> mShaderPack;
   std::shared_ptr<shader::RayTracingShaderPackInstance> mShaderPackInstance;
 

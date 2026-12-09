@@ -14,6 +14,8 @@ hitAttributeEXT vec3 attribs;
 
 layout(location = 0) rayPayloadInEXT Ray ray;
 
+#include "outputs.glsl"
+
 #define SET_NUM 1
 #include "./scene_set.glsl"
 #undef SET_NUM
@@ -47,9 +49,9 @@ void main() {
   ray.directDiffuse = dl.diffuse;
   ray.directSpecular = dl.specular;
   sampleBsdf(s);
-  ray.prevWorldPos = instancePoint(prevTlasInstances.i[gl_InstanceID], objectPos);
-  ray.normal = worldShadingNormal;
-  ray.albedo = baseColor;
-  ray.segmentation = uvec4(0);
+  if (ray.recordAovs != 0) {
+    writeGeometricAovs(true, worldPosition, vec3(0.0), worldShadingNormal, baseColor, uvec4(0),
+                       instancePoint(prevTlasInstances.i[gl_InstanceID], objectPos));
+  }
   ray.scattered = 1;
 }

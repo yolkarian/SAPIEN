@@ -15,6 +15,22 @@ namespace scene {
 namespace {
 std::mutex gSceneDependenciesMutex;
 std::unordered_map<Scene *, std::vector<Scene *>> gSceneDependencies;
+
+// A feature counts as used unless every material leaves it at the value that turns it off, so
+// compiling it out never changes a result (NaN parameters keep it too).
+Scene::RTMaterialFeatures materialFeatures(std::vector<GpuMaterial> const &records) {
+  Scene::RTMaterialFeatures features;
+  for (auto const &record : records) {
+    auto const &p = record.parameters;
+    features.coat |= !(p.coatWeight <= 0.f);
+    features.fuzz |= !(p.fuzzWeight <= 0.f);
+    features.transmission |= !(p.transmissionWeight <= 0.f) ||
+                             record.textures[resource::SVMetallicMaterial::eTransmission] >= 0;
+    features.anisotropy |= !(p.specularAnisotropy <= 0.f);
+    features.emission |= p.emissionStrength != 0.f && p.emissionColor != glm::vec3(0.f);
+  }
+  return features;
+}
 } // namespace
 
 namespace detail {
@@ -1430,6 +1446,7 @@ void Scene::createRTStorageBuffers(StructDataLayout const &geometryInstanceBuffe
   for (auto const &material : mRTMaterials) {
     mRTMaterialRecords.push_back(packMaterial(*material, textureSlot));
   }
+  mRTMaterialFeatures = materialFeatures(mRTMaterialRecords);
   mRTMaterialBuffer = core::Buffer::Create(
       *mContext, std::max<size_t>(mRTMaterialRecords.size(), 1) * sizeof(GpuMaterial),
       vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferDst,
@@ -1552,6 +1569,11 @@ uint64_t Scene::getRTTablesVersion() {
   return mRTTablesVersion;
 }
 
+Scene::RTMaterialFeatures Scene::getRTMaterialFeatures() {
+  std::lock_guard lock(mRTResourcesLock);
+  return mRTMaterialFeatures;
+}
+
 std::optional<Scene::RTMaterialVersions> Scene::uploadRTMaterials() {
   std::lock_guard lock(mRTResourcesLock);
   if (mRTResourcesVersion != mVersion) {
@@ -1617,6 +1639,7 @@ std::optional<Scene::RTMaterialVersions> Scene::uploadRTMaterials() {
   }
   mRTMaterialBuffer->upload(records);
   mRTMaterialRecords = std::move(records);
+  mRTMaterialFeatures = materialFeatures(mRTMaterialRecords);
   ++mRTMaterialVersions.content;
   mRTMaterialVersions.emission += emissionChanged;
   return mRTMaterialVersions;

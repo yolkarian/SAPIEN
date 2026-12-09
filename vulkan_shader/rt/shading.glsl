@@ -3,6 +3,42 @@
 #define RT_SHADOW_POINT_SETS
 #include "../common/rt_shadow.glsl"
 
+// The ray tracing renderer defines SAPIEN_NO_POINT_LIGHTS, SAPIEN_NO_DIRECTIONAL_LIGHTS,
+// SAPIEN_NO_SPOT_LIGHTS (spot and textured lights), SAPIEN_NO_PARALLELOGRAM_LIGHTS,
+// SAPIEN_NO_ENVIRONMENT_SAMPLING (no environment map) and SAPIEN_NO_EMISSIVE_SAMPLING (no emissive
+// material) when the scene has none of that light. Its count is then the constant 0 the push
+// constant would hold, and the code that samples it compiles away.
+#ifdef SAPIEN_NO_POINT_LIGHTS
+#define RT_POINT_LIGHTS 0
+#else
+#define RT_POINT_LIGHTS pointLightCount
+#endif
+#ifdef SAPIEN_NO_DIRECTIONAL_LIGHTS
+#define RT_DIRECTIONAL_LIGHTS 0
+#else
+#define RT_DIRECTIONAL_LIGHTS directionalLightCount
+#endif
+#ifdef SAPIEN_NO_SPOT_LIGHTS
+#define RT_SPOT_LIGHTS 0
+#else
+#define RT_SPOT_LIGHTS spotLightCount
+#endif
+#ifdef SAPIEN_NO_PARALLELOGRAM_LIGHTS
+#define RT_PARALLELOGRAM_LIGHTS 0
+#else
+#define RT_PARALLELOGRAM_LIGHTS parallelogramLightCount
+#endif
+#ifdef SAPIEN_NO_ENVIRONMENT_SAMPLING
+#define RT_ENV_WIDTH 0
+#else
+#define RT_ENV_WIDTH envWidth
+#endif
+#ifdef SAPIEN_NO_EMISSIVE_SAMPLING
+#define RT_EMISSIVE_COUNT 0
+#else
+#define RT_EMISSIVE_COUNT emissiveCount
+#endif
+
 // Light that reaches s.pos's offset origin from direction L within tMax, after transparent
 // occluders (common/rt_shadow.glsl).
 vec3 traceShadow(vec3 origin, vec3 L, float tMax) {
@@ -43,7 +79,7 @@ bool isBlack(vec3 c) {
 // them, so they are only light-sampled, with MIS weight 1, in every lightSampling mode.
 // ---------------------------------------------------------------------------------------------
 void tracePointLights(Surface s, inout DirectLighting result) {
-  for (int i = 0; i < pointLightCount; ++i) {
+  for (int i = 0; i < RT_POINT_LIGHTS; ++i) {
     PointLight light = pointLights.l[i];
     vec3 target = light.position;
     vec3 toCenter = target - s.pos;
@@ -70,7 +106,7 @@ void tracePointLights(Surface s, inout DirectLighting result) {
 }
 
 void traceDirectionalLights(Surface s, inout DirectLighting result) {
-  for (int i = 0; i < directionalLightCount; ++i) {
+  for (int i = 0; i < RT_DIRECTIONAL_LIGHTS; ++i) {
     DirectionalLight light = directionalLights.l[i];
     vec3 L = normalize(-light.direction);
     if (light.softness > 0.0) {
@@ -91,7 +127,7 @@ void traceDirectionalLights(Surface s, inout DirectLighting result) {
 }
 
 void traceSpotLights(Surface s, inout DirectLighting result) {
-  for (int i = 0; i < spotLightCount; ++i) {
+  for (int i = 0; i < RT_SPOT_LIGHTS; ++i) {
     SpotLight light = spotLights.l[i];
     vec3 centerDir = vec3(0.0, 0.0, -1.0) * mat3(light.viewMat);
     vec3 target = light.position;
@@ -131,7 +167,7 @@ void traceSpotLights(Surface s, inout DirectLighting result) {
 }
 
 void traceParallelogramLights(Surface s, inout DirectLighting result) {
-  for (int i = 0; i < parallelogramLightCount; ++i) {
+  for (int i = 0; i < RT_PARALLELOGRAM_LIGHTS; ++i) {
     ParallelogramLight light = parallelogramLights.l[i];
     vec3 d = light.position + rnd(ray.seed) * light.edge0 + rnd(ray.seed) * light.edge1 - s.pos;
     float d2 = max(dot(d, d), 1e-12);
@@ -164,16 +200,17 @@ void traceParallelogramLights(Surface s, inout DirectLighting result) {
 // divides by it, so q is part of its pdf and of the MIS weights.
 // ---------------------------------------------------------------------------------------------
 float lightTechniqueProbability() {
-  int present = (envWidth > 0 ? 1 : 0) + (emissiveCount > 0 ? 1 : 0);
+  int present = (RT_ENV_WIDTH > 0 ? 1 : 0) + (RT_EMISSIVE_COUNT > 0 ? 1 : 0);
   return present > 0 ? 1.0 / float(present) : 0.0;
 }
 
 // q times the solid-angle pdf of light-sampling the environment toward d
 float envLightPdf(vec3 d) {
-  if (envWidth <= 0) {
+  if (RT_ENV_WIDTH <= 0) {
     return 0.0;
   }
-  return lightTechniqueProbability() * uintBitsToFloat(envAlias.e[envDirectionCell(d, envWidth)].z);
+  return lightTechniqueProbability() *
+         uintBitsToFloat(envAlias.e[envDirectionCell(d, RT_ENV_WIDTH)].z);
 }
 
 vec3 envRadiance(vec3 d) {
@@ -183,13 +220,13 @@ vec3 envRadiance(vec3 d) {
 void estimateEnvironment(Surface s, inout DirectLighting result) {
 #if !defined(LIGHT_SAMPLING_BSDF)
   float q = lightTechniqueProbability();
-  if (envWidth <= 0 || rnd(ray.seed) >= q) {
+  if (RT_ENV_WIDTH <= 0 || rnd(ray.seed) >= q) {
     return;
   }
-  uint count = uint(envWidth * (envWidth / 2));
+  uint count = uint(RT_ENV_WIDTH * (RT_ENV_WIDTH / 2));
   uint cell = min(uint(rnd(ray.seed) * float(count)), count - 1);
   uint chosen = aliasSample(envAlias.e[cell].xy, cell, uint(rnd(ray.seed) * 4294967296.0));
-  vec3 L = envCellDirection(chosen, envWidth, rnd(ray.seed), rnd(ray.seed));
+  vec3 L = envCellDirection(chosen, RT_ENV_WIDTH, rnd(ray.seed), rnd(ray.seed));
   float pdf = q * uintBitsToFloat(envAlias.e[chosen].z);
   vec3 fDiff, fSpec;
   evalBsdfSplit(s, L, fDiff, fSpec);
@@ -215,10 +252,10 @@ float emissiveLightPdf(uint index, float d2, float cosL, float area2) {
 void estimateEmissiveTriangles(Surface s, inout DirectLighting result) {
 #if !defined(LIGHT_SAMPLING_BSDF)
   float q = lightTechniqueProbability();
-  if (emissiveCount <= 0 || rnd(ray.seed) >= q) {
+  if (RT_EMISSIVE_COUNT <= 0 || rnd(ray.seed) >= q) {
     return;
   }
-  uint count = uint(emissiveCount);
+  uint count = uint(RT_EMISSIVE_COUNT);
   uint cell = min(uint(rnd(ray.seed) * float(count)), count - 1);
   uint index = aliasSample(emissiveAlias.e[cell], cell, uint(rnd(ray.seed) * 4294967296.0));
   EmissiveTriangle tri = emissiveTriangles.t[index];

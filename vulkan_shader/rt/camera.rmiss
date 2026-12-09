@@ -7,6 +7,8 @@
 
 layout(location = 0) rayPayloadInEXT Ray ray;
 
+#include "outputs.glsl"
+
 layout(set = 1, binding = 10) uniform samplerCube samplerEnvironment;
 
 void main() {
@@ -15,15 +17,13 @@ void main() {
   ray.emission = Li * bsdfHitWeight(ray.bsdfPdf, ray.envLightPdf);
   ray.directDiffuse = vec3(0.0);
   ray.directSpecular = vec3(0.0);
-  ray.albedo = Li;
-  ray.normal = vec3(0.0);
-  ray.segmentation = uvec4(0);
   ray.attenuation = vec3(0.0);
   ray.diffuseAttenuation = vec3(0.0);
-  ray.prevWorldPos = vec3(0.0);
-  ray.depth = maxDepth + 1;
   ray.origin = vec3(0.0);
   ray.alpha = 0.0;
+  if (ray.recordAovs != 0) {
+    writeGeometricAovs(false, vec3(0.0), ray.direction, vec3(0.0), Li, uvec4(0), vec3(0.0));
+  }
   // nothing was hit: the path ended without a scattering event here
   ray.scattered = 0;
 }

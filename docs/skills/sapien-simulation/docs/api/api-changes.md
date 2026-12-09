@@ -194,9 +194,31 @@ The `rt` path tracer samples its lights:
   (linked into svulkan2, whose `cmake/zig.cmake` SAPIEN shares; wheels and the SDK need no Zig
   at run time).
 - `rt` and `shadow_catcher` trace shadow rays inline with a ray query from the closest-hit
-  shader (`common/rt_shadow.glsl`, `traceShadowTransmittance`), about 3x cheaper per sample than
+  shader (`common/rt_shadow.glsl`, `traceShadowTransmittance`), about 5x cheaper per sample than
   the pipeline trace they replace, with unchanged images. A custom ray-tracing pack may omit
   `shadow.rmiss` (miss shader 1 when present); the built-in packs no longer ship it.
+- The `rt` camera payload (`rt/ray.glsl`) no longer carries `albedo`, `normal`,
+  `prevWorldPos`, `segmentation` and `depth`: the closest-hit or miss shader that finds a
+  pixel's first surface writes those outputs (`rt/outputs.glsl`, `writeGeometricAovs`) when
+  `camera.rgen` sets the payload's `recordAovs`. The renderer's camera and output descriptor
+  sets are visible to raygen, closest-hit and miss stages. Outputs are unchanged.
+- **Behavior change:** ray-tracing cameras compile their pack with `SAPIEN_NO_*` defines for the
+  material features (`COAT`, `FUZZ`, `TRANSMISSION`, `ANISOTROPY`) and light kinds
+  (`POINT_LIGHTS`, `DIRECTIONAL_LIGHTS`, `SPOT_LIGHTS`, `PARALLELOGRAM_LIGHTS`,
+  `ENVIRONMENT_SAMPLING`, `EMISSIVE_SAMPLING`) the scene lacks; images are unchanged. Adding or
+  removing such a feature recompiles the pack and rebuilds the camera's ray-tracing resources
+  on the next frame, which makes that frame slower.
+- **Behavior change:** in `rt`, `shadow_catcher` and the `rt_batch` `pbr` tier a dielectric's
+  diffuse base is scaled by one minus its specular lobe's directional albedo
+  (`openpbrDielectricAlbedo`, tabulated over view angle, roughness and IOR) instead of one minus
+  the Fresnel factor at the view direction. Rough surfaces no longer darken toward grazing (a
+  ground plane toward the horizon); images of rough dielectrics seen at shallow angles get
+  brighter.
+- **Behavior change:** the `default` and `vr_default` G-buffer passes keep a front face's
+  interpolated normal even where it points away from the camera and flip only a back face's
+  (`sapienFacingNormal` in `common/raster_material.glsl`, replacing `faceforward`), which removes
+  black stripes along creases of smoothed meshes such as stair nosings seen from above. A custom
+  raster pack copying the old G-buffer shaders keeps the old behavior.
 
 Shader packs declare their parameters in `pack.json`:
 

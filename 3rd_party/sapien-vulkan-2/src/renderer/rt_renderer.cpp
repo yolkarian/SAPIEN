@@ -79,7 +79,6 @@ void RTRenderer::setScene(std::shared_ptr<scene::Scene> scene) {
 
 void RTRenderer::prepareObjects() {
   auto objects = mScene->getObjects();
-  // auto objects = mScene->getVisibleObjects();
   mObjectBuffer = core::Buffer::Create(
       *mContext, std::max(size_t(1), objects.size()) * mObjectBufferLayout.size,
       vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferDst,
@@ -88,7 +87,6 @@ void RTRenderer::prepareObjects() {
 
 void RTRenderer::updateObjects() {
   auto objects = mScene->getObjects();
-  // auto objects = mScene->getVisibleObjects();
 
   uint32_t segOffset = mObjectBufferLayout.elements.at("segmentation").offset;
   uint32_t transparencyOffset = mObjectBufferLayout.elements.at("transparency").offset;
@@ -110,6 +108,29 @@ void RTRenderer::updateObjects() {
     ++count;
   }
   mObjectBuffer->unmap();
+}
+
+ShaderDefines RTRenderer::sceneShaderDefines() {
+  ShaderDefines defines = mShaderDefines;
+  auto absent = [&](bool present, char const *name) {
+    if (!present) {
+      defines[name] = "";
+    }
+  };
+  auto materials = mScene->getRTMaterialFeatures();
+  absent(materials.coat, "SAPIEN_NO_COAT");
+  absent(materials.fuzz, "SAPIEN_NO_FUZZ");
+  absent(materials.transmission, "SAPIEN_NO_TRANSMISSION");
+  absent(materials.anisotropy, "SAPIEN_NO_ANISOTROPY");
+  // the light counts of updatePushConstant() and the tables of IntegratorTables::build
+  absent(!mScene->getPointLights().empty(), "SAPIEN_NO_POINT_LIGHTS");
+  absent(!mScene->getDirectionalLights().empty(), "SAPIEN_NO_DIRECTIONAL_LIGHTS");
+  absent(!mScene->getSpotLights().empty() || !mScene->getTexturedLights().empty(),
+         "SAPIEN_NO_SPOT_LIGHTS");
+  absent(!mScene->getParallelogramLights().empty(), "SAPIEN_NO_PARALLELOGRAM_LIGHTS");
+  absent(mEnvironmentMap != nullptr, "SAPIEN_NO_ENVIRONMENT_SAMPLING");
+  absent(materials.emission, "SAPIEN_NO_EMISSIVE_SAMPLING");
+  return defines;
 }
 
 void RTRenderer::prepareRender(scene::Camera &camera) {
@@ -163,6 +184,11 @@ void RTRenderer::prepareRender(scene::Camera &camera) {
     }
   }
 
+  // a light kind or material feature that appeared or vanished changes the compiled shaders
+  if (!mRequiresRebuild && sceneShaderDefines() != mPipelineDefines) {
+    mRequiresRebuild = true;
+  }
+
   if (mRequiresRebuild) {
     mFrameCount = 0;
 
@@ -184,11 +210,12 @@ void RTRenderer::prepareRender(scene::Camera &camera) {
     }
     mMaterialVersions = materialVersions.value_or(scene::Scene::RTMaterialVersions{});
 
+    mPipelineDefines = sceneShaderDefines();
     mShaderPackInstance = std::make_shared<shader::RayTracingShaderPackInstance>(
         mContext,
         shader::RayTracingShaderPackInstanceDesc{
             .shaderDir = mShaderDir,
-            .defines = mShaderDefines,
+            .defines = mPipelineDefines,
             .maxMeshes = static_cast<uint32_t>(mScene->getRTVertexBuffers().size()),
             .maxTextures = static_cast<uint32_t>(mScene->getRTTextures().size()),
             .maxPointSets = static_cast<uint32_t>(mScene->getRTPointSetBuffers().size())});

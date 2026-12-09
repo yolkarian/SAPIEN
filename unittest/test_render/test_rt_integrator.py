@@ -1025,6 +1025,75 @@ class MaterialEdits(unittest.TestCase):
             quick.get_picture("HdrColor")[SIZE // 2, SIZE // 2, :3], [0, 0, 1], atol=0.02)
 
 
+class SceneSpecialization(unittest.TestCase):
+    """The renderer compiles every light kind and material lobe the scene lacks out of its
+    shaders. An orange sphere at the origin, seen from x = -3 under a white ambient light: each
+    edit adds something the first frame's shaders left out, and the camera must then render
+    what a camera of a scene that had it from the start renders."""
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.environment = Path(directory.name) / "environment.exr"
+        write_exr(self.environment, np.full((32, 64, 3), 2.0, np.float32))
+
+    def sphere(self):
+        """The scene, its camera and the sphere's material."""
+        scene = sapien.Scene()
+        self.addCleanup(scene.close)
+        scene.set_ambient_light([1.0, 1.0, 1.0])
+        material = sapien.render.RenderMaterial(base_color=[0.8, 0.4, 0.2, 1])
+        builder = scene.create_actor_builder()
+        builder.add_sphere_visual(radius=1.0, material=material)
+        builder.build_kinematic()
+        camera = scene.add_camera("camera", SIZE, SIZE, 1.0, 0.1, 20.0, render_config=config(spp=16))
+        camera.entity.pose = sapien.Pose([-3.0, 0.0, 0.0])
+        return scene, camera, material
+
+    def edits(self) -> dict:
+        def coat(scene, material):
+            material.coat_weight = 1.0
+            material.coat_color = [0.0, 0.0, 1.0]
+
+        def fuzz(scene, material):
+            material.fuzz_weight = 1.0
+            material.fuzz_color = [0.0, 0.0, 1.0]
+            material.fuzz_roughness = 1.0
+
+        def transmission(scene, material):
+            material.transmission = 1.0
+
+        def emission(scene, material):
+            material.emission = [0.0, 1.0, 0.0, 1.0]
+
+        return {
+            "coat": coat,
+            "fuzz": fuzz,
+            "transmission": transmission,
+            "emission": emission,
+            "point light": lambda scene, material: scene.add_point_light([-2.0, 0.0, 0.0], [8.0] * 3),
+            "directional light": lambda scene, material: scene.add_directional_light([1.0, 0.0, 0.0], [3.0] * 3),
+            "spot light": lambda scene, material: scene.add_spot_light(
+                [-2.0, 0.0, 0.0], [1.0, 0.0, 0.0], 1.0, 1.5, [8.0] * 3),
+            "environment map": lambda scene, material: scene.set_environment_map(str(self.environment)),
+        }
+
+    def test_what_appears_after_the_first_frame_renders(self) -> None:
+        centre = disk(0.5)
+        for name, edit in self.edits().items():
+            with self.subTest(edit=name):
+                fresh_scene, fresh_camera, fresh_material = self.sphere()
+                edit(fresh_scene, fresh_material)
+                expected = render(fresh_scene, fresh_camera, 4)[centre].mean(0)
+
+                scene, camera, material = self.sphere()
+                before = render(scene, camera, 1)[centre].mean(0)
+                edit(scene, material)
+                edited = render(scene, camera, 4)[centre].mean(0)
+                self.assertGreater(float(np.abs(expected - before).max()), 0.1)
+                np.testing.assert_allclose(edited, expected, atol=0.02)
+
+
 class Defaults(unittest.TestCase):
     def test_defaults(self) -> None:
         cfg = sapien.render.RenderConfig("rt")

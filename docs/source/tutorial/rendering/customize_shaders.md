@@ -243,8 +243,8 @@ scene.add_directional_light([1, 1, -1], [2.0, 1.9, 1.8], shadow=True, shadow_cas
 ```
 
 On an RTX 3090, 256 environments with one shadowed directional light and
-128×128 cameras take 22 ms per frame with the defaults, 17.4 ms with one
-cascade and 14 ms with both changes. 1024 environments at `shadow_map_size=2048`
+128×128 cameras take 22.2 ms per frame with the defaults, 17.9 ms with one
+cascade and 14.7 ms with both changes. 1024 environments at `shadow_map_size=2048`
 need 48 GiB of shadow maps with 3 cascades and fit in 24 GiB only with one.
 
 `RenderMaterial()` defaults to a neutral white dielectric with `specular_weight=1.0`,
@@ -424,7 +424,29 @@ trace shadow rays inline with a ray query from the closest-hit shader
 (`common/rt_shadow.glsl`, `traceShadowTransmittance`) and have no `shadow.rmiss`: a
 `traceRayEXT` from the closest-hit shader suspends it and moves its whole state (the
 surface's OpenPBR material and the payload) through the ray-tracing stack for every
-shadow ray, which cost about three times as much per sample.
+shadow ray, which cost about five times as much per sample.
+
+The camera ray's payload (`rt/ray.glsl`) carries only the path state. The closest-hit
+or miss shader that finds the first surface a pixel's first sample sees writes that
+surface's `outAlbedo`, `outNormal`, `outPosition`, `outDepth`, `outMotionVector` and
+`outSegmentation` itself (`rt/outputs.glsl`, `writeGeometricAovs`) when `camera.rgen`
+sets the payload's `recordAovs`. A pack doing the same must give its camera and output
+sets to the closest-hit and miss stages too, as the renderer's descriptor-set layouts
+do: each payload word is copied through the ray-tracing stack at every trace call, so
+returning these outputs in the payload made every bounce slower.
+
+The renderer compiles its ray-tracing pack once per combination of what the scene
+contains: it defines `SAPIEN_NO_COAT`, `SAPIEN_NO_FUZZ`, `SAPIEN_NO_TRANSMISSION` (no
+transmission weight or texture) and `SAPIEN_NO_ANISOTROPY` when no material of the
+scene uses that OpenPBR feature, and `SAPIEN_NO_POINT_LIGHTS`,
+`SAPIEN_NO_DIRECTIONAL_LIGHTS`, `SAPIEN_NO_SPOT_LIGHTS` (spot and textured lights),
+`SAPIEN_NO_PARALLELOGRAM_LIGHTS`, `SAPIEN_NO_ENVIRONMENT_SAMPLING` (no environment map)
+and `SAPIEN_NO_EMISSIVE_SAMPLING` (no emissive material) when it has none of that light.
+`openpbrSurface` and the light loops of `rt/shading.glsl` then replace the parameter or
+count by the value it has anyway, so the image does not change while the compiler drops
+the unused code. A scene that gains or loses such a feature recompiles the pack and
+rebuilds the camera's ray-tracing resources on its next frame, as a scene change does.
+Custom packs may test the same defines.
 
 ## Post-processing passes
 
