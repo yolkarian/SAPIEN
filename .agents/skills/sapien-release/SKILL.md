@@ -15,9 +15,9 @@ release workflow.
 Paths below are relative to the repository root:
 
 - `.github/workflows/build-tagged-release.yml`: workflow dispatched by `gh`; it publishes the
-  Linux and Windows wheels and the Linux C++ SDK
+  Linux wheels and the Linux C++ SDK
   (`sapien-sdk-<version>-linux_x86_64.tar.gz`, packed and tested by `scripts/build.sh`).
-- `CHANGELOG.md`: manually maintained project changelog.
+- `CHANGELOG.md`: manually maintained project changelog and full release record.
 
 Run shell commands from the repository root unless a command says otherwise.
 
@@ -57,19 +57,20 @@ Release notes follow the [pi coding agent](https://github.com/earendil-works/pi/
 
 - Wheels now ... / Requires ...
 
-See `CHANGELOG.md` for reasoning, measurements, and migration detail behind each entry.
+See `CHANGELOG.md` for the full list of changes, measurements, and migration details.
 ```
 
 ### Rules
 
+- **Keep it short.** Aim for 12-18 entries and under 50 lines total. GitHub release notes are a curated summary, not a mirror of `CHANGELOG.md`: omit minor fixes, internal refactors, and low-impact entries from the release notes and leave them in `CHANGELOG.md`.
 - **One entry = one line** (two at most). Lead with the observable effect, then the action the reader must take. Name the replacement for anything removed or renamed on the same line.
+- **Group by feature, not commit.** Several commits that deliver one feature or one fix belong in a single entry that summarizes the user-visible result. Order entries by user impact, most important first.
 - **Highlights first.** Pick 1-4 entries a returning user would care about most. Each highlight is a bold summary plus one sentence and an optional docs link. Highlights may overlap with entries below — that is intentional.
-- **Categories in order:** `Highlights` (optional, for notable releases), `Breaking`, `Added`, `Changed`, `Fixed`, `Build and packaging` (when packaging/toolchain changed), `Documentation`. Omit empty sections.
+- **Categories in order:** `Highlights` (optional, for notable releases), `Breaking`, `Added`, `Changed`, `Fixed`, `Build and packaging` (when packaging/toolchain changed), `Documentation`. Omit empty sections. Keep each non-highlight section to a handful of grouped entries, not every commit.
 - **No mechanism, measurements, or file-level detail.** Move symbol names beyond the API surface, internal file paths, benchmark numbers, and design rationale to `CHANGELOG.md`; point there once in the footer rather than repeating it inline.
 - **Drop entries with no user-visible or integrator-visible effect.** Refactors, comment cleanups, and internal renames do not appear unless they change behavior.
 - **Link where possible.** Append `([#123](url))` / `([#123](url) by @user)` for traceability when an issue or PR exists.
-- **Aim for well under 80 lines total.** If it reads like documentation, it is too long.
-- `CHANGELOG.md` carries the same concise entries plus an extra paragraph of reasoning/evidence where it matters. It uses the same category headings so the two stay aligned.
+- `CHANGELOG.md` is the complete record: it uses the same category headings (except `Highlights`), keeps full details, reasoning, measurements, migration tables, and minor changes omitted from the short GitHub release notes, and is where the release notes point for everything else.
 
 ### Before / after
 
@@ -170,7 +171,7 @@ you later create a changelog/release-prep commit, rerun this snippet so
    git diff "${PREVIOUS_TAG}..${TARGET_COMMIT}" -- <important-path>
    ```
 
-   Write release notes using the template and rules in [Release note style](#release-note-style). Keep them scannable — one line per entry, observable effect first, replacement named on the same line. Save mechanism and measurements for `CHANGELOG.md`.
+   Group the commits by feature or theme first, then write release notes using the template and rules in [Release note style](#release-note-style). Keep them short and scannable — one line per grouped entry, observable effect first, replacement named on the same line. Put the details of every change, including minor fixes not highlighted in the release notes, in `CHANGELOG.md`.
 
 3. Write release notes and update the changelog if needed:
 
@@ -181,9 +182,13 @@ you later create a changelog/release-prep commit, rerun this snippet so
    ```
 
    Update `CHANGELOG.md` before dispatch when the release includes changes not
-   yet recorded there. Use the same concise category headings as the release
-   notes (`Highlights` / `Breaking` / `Added` / `Changed` / `Fixed` / `Build and packaging`). Rename the standing `## Unreleased` heading to a dated `RELEASE_TAG` section, then add a fresh empty `## Unreleased` above it so the
-   next change has somewhere to land. Commit and push that release-preparation change, then rerun step 1 so `GIT_REF`, `TARGET_COMMIT`, and `RANGE` reflect the final pushed commit.
+   yet recorded there. Use the same category headings as the release notes
+   (`Breaking` / `Added` / `Changed` / `Fixed` / `Build and packaging`) and keep
+   the full detail there, including entries omitted from the short GitHub release
+   notes. Rename the standing `## Unreleased` heading to a dated `RELEASE_TAG`
+   section, then add a fresh empty `## Unreleased` above it so the next change has
+   somewhere to land. Commit and push that release-preparation change, then rerun
+   step 1 so `GIT_REF`, `TARGET_COMMIT`, and `RANGE` reflect the final pushed commit.
 
 4. Dispatch the workflow with the reviewed notes:
 
@@ -209,7 +214,7 @@ you later create a changelog/release-prep commit, rerun this snippet so
    ```
 
 6. Once the release is published (`gh release view "${RELEASE_TAG}"` succeeds), check its
-   assets: Linux wheels for CPython 3.9-3.13, Windows wheels for 3.9-3.12, and the C++ SDK
+   assets: Linux wheels for CPython 3.9-3.13 and the C++ SDK
    `sapien-sdk-<version>-linux_x86_64.tar.gz`. A missing asset means a job of the run failed;
    report it instead of announcing the release.
 
@@ -237,7 +242,7 @@ you later create a changelog/release-prep commit, rerun this snippet so
 - The workflow only consumes `release_notes`; it must not generate final release notes itself.
 - Always read/analyze commits since the previous release tag before composing release notes.
 - Do not publish raw commit logs as release descriptions unless the user explicitly asks.
-- Do not paste changelog sections into release notes verbatim — rewrite to one line per entry per the template above.
+- Do not paste changelog sections into release notes verbatim — rewrite them as a short grouped summary per the template above, and leave the rest in `CHANGELOG.md`.
 - Do not overwrite or delete an existing GitHub release or stable release tag without explicit user approval.
 - Ignore `nightly` and `dev-nightly` when computing the previous release tag; they are moving test releases of `main` and `dev`.
 - A release is incomplete without the Linux C++ SDK archive next to the wheels; C++ programs

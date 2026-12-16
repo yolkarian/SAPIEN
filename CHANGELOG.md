@@ -1,9 +1,11 @@
 # Changelog
 
-Notable user-facing and developer-facing changes are documented here.
-Release descriptions are written from reviewed commits and diffs, then passed to the tagged release workflow as input.
+Notable user-facing and developer-facing changes are documented here in detail.
+GitHub release descriptions are concise summaries of this file, written from reviewed commits and diffs, then passed to the tagged release workflow as input.
 
 ## Unreleased
+
+## 3.0.0+fork.17 - 2026-12-16
 
 ### Added
 
